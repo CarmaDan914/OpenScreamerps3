@@ -1,3 +1,21 @@
+
+/* PS3 process parameters */
+#ifdef OPENSCREAMER_PS3
+#include <stdio.h>
+#include <sys/process.h>
+#include <malloc.h>
+
+SYS_PROCESS_PARAM(1001, 0x100000);
+#endif
+
+
+/* OPENSCREAMER_PS3_CPU_PAUSE */
+#ifdef OPENSCREAMER_PS3
+#define OPENSCREAMER_CPU_PAUSE() __asm__ __volatile__("or 27,27,27" ::: "memory")
+#else
+#define OPENSCREAMER_CPU_PAUSE() SDL_CPUPauseInstruction()
+#endif
+
 /*
  * main.c - OpenScreamer, track viewer.
  *
@@ -34,6 +52,14 @@
 #include "s2_port.h"
 #include "controls.h"
 #include <setjmp.h>
+
+/* PS3_TEST105_GEOMETRY: optimize renderer hot paths, not game logic.
+   Keep the compilation unit's existing floating-point semantics. */
+#if defined(OPENSCREAMER_PS3) && defined(__GNUC__) && !defined(__clang__)
+#define PS105_HOT __attribute__((optimize("O3")))
+#else
+#define PS105_HOT
+#endif
 
 /* every event loop gets the game controller's buttons as keys (controls.c), and F5 -- the
    frames a second, on every screen -- is taken here (poll_event) */
@@ -127,9 +153,17 @@ static float g_cy = 130.0f;   /* the projection's centre row */
    OS_EYE to try another -- Screamer 2's picture measured about 0.675 against the original's */
 #define EYE_LINE (getenv("OS_EYE") ? (float)atof(getenv("OS_EYE")) : 0.65f)
 static int   g_vh = 200;      /* rows of the screen the 3D view covers */
+#ifdef OPENSCREAMER_PS3
+static int ps106_view_top;     /* first raster row of the active menu viewport */
+static int ps107_race_split;   /* active only during the two race render passes */
+#endif
 
 static uint8_t  *fb;          /* colour: the palette's number (see show_palette) */
 static float    *zb;          /* 1/depth per pixel; bigger is nearer           */
+#ifdef OPENSCREAMER_PS3
+/* PS3_TEST104: only the software rasterizer needs its own depth buffer. */
+static int ps104_cpu_depth_valid;
+#endif
 static int16_t  *idb;         /* which scene object owns the pixel, -1 = none  */
 static int g_tie_rule = 1;   /* OS_NOTIE=1 switches the same-depth rule off (for comparing) */
 #define MAX_OBJS 256                 /* the pool of cars, props, puffs, sparks ... (g_car) */
@@ -143,6 +177,7 @@ static int       g_smg_rows = 64;
 static int       g_dbg_quad;        /* OS_S2PUFFQUAD: a test, the dust's square shown whole */
 static int       g_have_smg;
 static const scene *g_scene;
+static int g_menu_geometry; /* room contents can change at the same address */
 static uint32_t g_pal[256];   /* MAPn.COL, scaled to 8 bits */
 /*
  * THE PICTURE IS EIGHT BITS A PIXEL (2026-10-16, for the MiSTer: the 32-bit picture and its
@@ -379,23 +414,1160 @@ static jmp_buf *g_next_part;           /* where os_go() jumps back to: the loop 
 #define MISTER_MARK(k) ((void)0)
 #endif
 
+
+#ifdef OPENSCREAMER_PS3
+
+/* PS3_TEST56_NATIVE_RSX */
+
+#include "/home/dorsz/rsxkit-WORKING-GRAPHICS02/include/rsxkit/rsxkit.h"
+#include <sysutil/sysutil.h>
+
+/* PS3_TEST87_TEXTURE_PREVIEW */
+/* PS3_TEST88_TEXTURE_LRU */
+/* PS3_TEST89_RSX_FULL */
+/* PS3_TEST90_RSX_LAYERS */
+/* PS3_TEST91_GLASS_BLEND */
+/* PS3_TEST93_REFLECTION_ENDIAN */
+/* PS3_TEST94_RSX_EFFECTS */
+/* PS3_TEST95_PARTICLE_GROUND */
+/* PS3_TEST96_ATTRACT_REPLAY */
+#define PS95_GROUND 1u
+#define PS95_SPRITE 2u
+/* PS3_TEST100_TEXTURE_PRESSURE */
+#define PS87_TEX_SLOTS 320u
+/* PS3_TEST102: >255 resident pages require 16-bit triangle slot IDs. */
+#define PS100_HASH_SIZE 4096u
+#define PS87_MAX_TRIANGLES 20000u /* TEST107: combined split views, within 2 MiB vertex region */
+#define PS87_TEX_BYTES (256u * 256u * 4u)
+#define PS87_SORT_OFFSET (2u << 20)
+#define PS87_TEX_OFFSET (4u << 20)
+#define PS90_LAYER_BYTES (1u << 20)
+#define PS90_LAYERS_BYTES (2u * PS90_LAYER_BYTES)
+
+typedef struct {
+    rsxkit_fb *image;
+    const uint32_t *pixels;
+    /* PS3_TEST103: retain the indexed frame and its shown palette, and
+       expand it only if the RSX draw falls back to the CPU framebuffer. */
+    uint32_t *deferred_rgb;
+    uint8_t deferred_indices[FB_MAXW * FB_MAXH];
+    uint32_t deferred_palette[256];
+    unsigned slot_fast_hits;
+    unsigned width;
+    unsigned height;
+    unsigned frames;
+    /* PS3_TEST86_RSX_PREVIEW: persistent GPU resources, not race heap. */
+    rsxkit_target *probe_target;
+    rsxkit_depth *probe_depth;
+    rsxkit_vertex *probe_vb;
+    uint32_t probe_offset, probe_fence, probe_count;
+    unsigned probe_split_at, probe_split_y; /* split boundary in vertices and screen rows */
+    int probe_attempted, probe_failed, probe_capture;
+    int probe_submitted, probe_completed;
+    unsigned probe_gpu_frames, probe_cpu_frames;
+    int probe_last_gpu;
+    unsigned probe_waits;
+    Uint64 probe_wait_ticks, probe_wait_peak;
+    Uint64 probe_upload_frame_ticks, probe_upload_peak;
+    unsigned probe_upload_total, probe_upload_count_peak;
+    unsigned probe_frame_slots, probe_slots_peak;
+    int probe_sky_ready, probe_layers_ready;
+    int probe_menu;                    /* TEST113: only the main options room */
+    float probe_fade, probe_fade_mix;
+    uint32_t probe_fade_color;
+    uint8_t probe_sky[FB_MAXW * FB_MAXH];
+    /* PS3_TEST114_RACE_EFFICIENCY: cache the exact indexed source of
+       the two mapped RGBA layers. The preceding fence has retired them. */
+    uint8_t layer_bg[FB_MAXW * FB_MAXH], layer_fg[FB_MAXW * FB_MAXH];
+    uint8_t layer_hud_nonempty[FB_MAXH];
+    uint32_t layer_palette[256];
+    int layer_valid;
+    unsigned layer_sky_rows, layer_hud_rows;
+    Uint64 sort_ticks, fence_ticks, flip_ticks;
+    int mapped_ready;    /* TEST115: retire previous frame before any GPU-visible write */
+    unsigned fan_reused;
+    float probe_w, probe_h;
+    unsigned probe_tex_count, probe_capacity;
+    unsigned probe_epoch, probe_full, probe_uploads, probe_report_frames;
+    unsigned probe_last_use[PS87_TEX_SLOTS];
+    const uint8_t *probe_pages[PS87_TEX_SLOTS];
+    unsigned char probe_keyed[PS87_TEX_SLOTS];
+    unsigned char probe_wrap[PS87_TEX_SLOTS];
+    uint32_t probe_palette[256];
+    uint32_t probe_smg_rgba[256];
+    int probe_smg_ready;
+    unsigned probe_glass, probe_glass_miss;
+    unsigned probe_reflect, probe_reflect_miss, probe_reflect_bad_uv;
+    unsigned probe_car224;
+    unsigned probe_smoke, probe_smoke_peak, probe_smoke_frames;
+    unsigned probe_smoke_miss, probe_sprite_other;
+    unsigned probe_shadow, probe_shadow_peak;
+    unsigned probe_dust, probe_dust_peak, probe_dust_frames;
+    unsigned probe_terrain_frames;
+    /* Direct-mapped hints, verified against the actual cache before use. */
+    uint16_t probe_hint[PS100_HASH_SIZE];
+    unsigned probe_overflow_frames, probe_tri_overflow_frames;
+    uint16_t probe_slots[PS87_MAX_TRIANGLES];
+    unsigned char probe_fx_flags[PS87_MAX_TRIANGLES];
+} ps56_state;
+
+/* PS3_TEST113_MENU_RSX: explicit coverage for the menu's 2D layer.
+   0 = untouched, 1 = opaque indexed glyph/sprite, 2 = darken background.
+   The pointer is non-NULL only between the room draw and its presentation. */
+static uint8_t ps113_coverage[FB_MAXW * FB_MAXH];
+static uint8_t *ps113_overlay;
+static float ps113_menu_fade = 1.0f;
+static uint32_t ps113_menu_fade_color;
+
+static void ps56_error(const char *msg)
+{
+    FILE *f = fopen(
+        "/dev_hdd0/game/SCRM00002/USRDIR/rsx-error.log",
+        "a");
+
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+}
+
+
+
+/* PS3_TEST86_RSX_PREVIEW */
+#define PS86_MAX_VERTICES (PS87_MAX_TRIANGLES * 3u)
+#define PS86_MAP_BYTES (PS87_TEX_OFFSET + PS87_TEX_SLOTS * PS87_TEX_BYTES + PS90_LAYERS_BYTES)
+_Static_assert(FB_MAXW * FB_MAXH * 4u <= PS90_LAYER_BYTES, "layer size");
+_Static_assert(PS87_TEX_SLOTS <= UINT16_MAX, "slot index fits uint16_t");
+_Static_assert(PS87_MAX_TRIANGLES <= UINT16_MAX, "triangle index fits uint16_t");
+_Static_assert(4u * (PS87_TEX_SLOTS + 1u) < UINT16_MAX, "bucket fits uint16_t");
+_Static_assert((PS86_MAX_VERTICES + 6u) * sizeof(rsxkit_vertex)
+               <= PS87_SORT_OFFSET, "preview vertex capacity");
+_Static_assert((PS86_MAP_BYTES & ((1u << 20) - 1u)) == 0,
+               "preview mapping must be in whole MiB");
+
+static void ps86_log(const char *msg, unsigned value)
+{
+    if (strstr(msg, "FAILED")) {
+        char error[128];
+        snprintf(error, sizeof error, "%s %u", msg, value);
+        ps56_error(error);
+    }
+}
+
+static int ps86_init(ps56_state *st)
+{
+    if (st->probe_attempted) return !st->probe_failed;
+    st->probe_attempted = 1;
+
+    st->probe_target = rsxkit_target_create(FB_MAXW, FB_MAXH);
+    st->probe_depth = rsxkit_depth_create(FB_MAXW, FB_MAXH);
+    if (!st->probe_target || !st->probe_depth) goto fail;
+
+    /* Larger cache, with the old capacities still available if RAM is tight. */
+    const unsigned caps[] = {PS87_TEX_SLOTS, 288u, 256u, 224u, 192u, 160u, 128u, 96u, 64u, 48u, 24u};
+    for (unsigned i = 0; i < sizeof caps / sizeof caps[0]; i++) {
+        const unsigned bytes = PS87_TEX_OFFSET + caps[i]*PS87_TEX_BYTES + PS90_LAYERS_BYTES;
+        st->probe_vb = memalign(1u << 20, bytes);
+        if (!st->probe_vb) continue;
+        if (rsxkit_map_main(st->probe_vb, bytes,
+                            &st->probe_offset) == RSXKIT_OK) {
+            st->probe_capacity = caps[i];
+            break;
+        }
+        (free)(st->probe_vb);
+        st->probe_vb = NULL;
+    }
+    if (!st->probe_vb) goto fail;
+    ps86_log("TEXTURE CAPACITY", st->probe_capacity);
+    ps86_log("MAPPED MIB", (PS87_TEX_OFFSET + st->probe_capacity * PS87_TEX_BYTES + PS90_LAYERS_BYTES) >> 20);
+
+    ps86_log("PREVIEW INIT OK offset", st->probe_offset);
+    return 1;
+
+fail:
+    if (st->probe_depth) rsxkit_depth_destroy(st->probe_depth);
+    if (st->probe_target) rsxkit_target_destroy(st->probe_target);
+    st->probe_depth = NULL;
+    st->probe_target = NULL;
+    st->probe_failed = 1;
+    ps86_log("PREVIEW INIT FAILED", 0);
+    return 0;
+}
+
+/* PS3_TEST115_PIPELINED_CAPTURE: the CPU transforms and clips geometry
+   in ordinary memory while the RSX finishes the preceding frame. Keep
+   the same fence, but wait only before writing vertices/textures/layers. */
+static int ps115_wait_mapped(ps56_state *st)
+{
+    if (st->mapped_ready) return !rsxkit_lost();
+    if (rsxkit_lost()) return 0;
+    /* A pending GPU fence is normal. Wait rather than alternate two
+       different renderers. Never modify mapped data unless it is retired. */
+    if (st->probe_fence && !rsxkit_fence_done(st->probe_fence)) {
+        ++st->probe_waits;
+        rsxkit_fence_wait(st->probe_fence);
+        if (rsxkit_lost() || !rsxkit_fence_done(st->probe_fence)) {
+            st->probe_failed = 1;
+            ps86_log("FENCE WAIT FAILED; CPU MODE", st->probe_fence);
+            return 0;
+        }
+    }
+    if (st->probe_submitted && !st->probe_completed) {
+        st->probe_completed = 1;
+        ps86_log("PREVIEW GPU FENCE COMPLETE", st->probe_fence);
+    }
+    st->mapped_ready = 1;
+    return 1;
+}
+
+static void ps86_begin(float width, float height, int defer_wait)
+{
+    ps56_state *st = os_slot(0);
+    if (!st) return;
+    st->probe_count = 0;
+    st->probe_split_y = st->probe_split_at = 0;
+    st->probe_capture = 0;
+    st->probe_menu = 0;
+    ps113_overlay = NULL;
+    st->probe_sky_ready = st->probe_layers_ready = 0;
+    st->layer_sky_rows = st->layer_hud_rows = 0;
+    st->sort_ticks = st->fence_ticks = st->flip_ticks = 0;
+    st->mapped_ready = 0;
+    st->fan_reused = 0;
+    if (width != FB_MAXW || height != FB_MAXH ||
+        rsxkit_lost() || !ps86_init(st)) {
+        ++st->probe_cpu_frames;
+        return;
+    }
+    if (!defer_wait && !ps115_wait_mapped(st)) {
+        ++st->probe_cpu_frames;
+        return;
+    }
+    if (memcmp(st->probe_palette, g_pal, sizeof st->probe_palette)) {
+        st->probe_tex_count = 0;
+        st->probe_smg_ready = 0;
+        memcpy(st->probe_palette, g_pal, sizeof st->probe_palette);
+    }
+    /* The epoch and palette metadata are CPU-only. Texture page contents
+       are not modified until ps115_wait_mapped() succeeds. No slot used
+       by any current-frame triangle may be evicted. */
+    if (++st->probe_epoch == 0) {
+        st->probe_tex_count = 0;
+        st->probe_epoch = 1;
+        memset(st->probe_last_use, 0, sizeof st->probe_last_use);
+    }
+    st->probe_full = 0;
+    st->probe_uploads = 0;
+    st->probe_upload_frame_ticks = 0;
+    st->probe_frame_slots = 0;
+    st->probe_glass = st->probe_glass_miss = 0;
+    st->probe_reflect = st->probe_reflect_miss = 0;
+    st->probe_reflect_bad_uv = 0;
+    st->probe_car224 = 0;
+    st->probe_smoke = st->probe_shadow = 0;
+    st->probe_w = width;
+    st->probe_h = height;
+    st->probe_capture = 1;
+}
+
+/* Only true between a successful race capture begin and presentation. */
+static int ps89_gpu_only(void)
+{
+    ps56_state *st = os_slot(0);
+    return st && st->probe_capture;
+}
+
+static unsigned ps90_layer_offset(const ps56_state *st)
+{
+    return PS87_TEX_OFFSET + st->probe_capacity * PS87_TEX_BYTES;
+}
+
+/* Snapshot the background before geometry. Later the software HUD draws
+   into fb as usual; compare with the snapshot to form an alpha-cutout layer.
+   Palette entries equal to the backdrop are necessarily indistinguishable. */
+static void ps90_save_sky(void)
+{
+    ps56_state *st = os_slot(0);
+    if (!st || !st->probe_capture) return;
+    memcpy(st->probe_sky, fb, sizeof st->probe_sky);
+    st->probe_sky_ready = 1;
+}
+
+/* Keep the exact old colour and cutout semantics, but avoid rewriting
+   2 MiB of mapped texture memory every frame. In particular, HUD-free
+   rows stay zero and the many unchanged panorama/ground rows stay put.
+   Equality is checked on indices, not a lossy hash. */
+static PS105_HOT void ps114_expand_layers(ps56_state *st,
+                               uint32_t *sky, uint32_t *hud,
+                               const uint8_t *bg, const uint8_t *fg,
+                               const uint32_t *pal)
+{
+    uint32_t opaque[256];
+    for (unsigned i = 0; i < 256u; i++)
+        opaque[i] = pal[i] | 0xff000000u;
+    const int valid = st->layer_valid &&
+        !memcmp(st->layer_palette, opaque, sizeof opaque);
+    for (unsigned y = 0; y < FB_MAXH; y++) {
+        const unsigned off = y * FB_MAXW;
+        const uint8_t *b = bg + off, *f = fg + off;
+        uint32_t *sk = sky + off, *hu = hud + off;
+        const int same_bg = valid &&
+            !memcmp(st->layer_bg + off, b, FB_MAXW);
+        if (!same_bg) {
+            for (unsigned x = 0; x < FB_MAXW; x += 4u) {
+                sk[x] = opaque[b[x]];
+                sk[x+1] = opaque[b[x+1]];
+                sk[x+2] = opaque[b[x+2]];
+                sk[x+3] = opaque[b[x+3]];
+            }
+            memcpy(st->layer_bg + off, b, FB_MAXW);
+            ++st->layer_sky_rows;
+        }
+        if (!memcmp(b, f, FB_MAXW)) {
+            if (!valid || st->layer_hud_nonempty[y]) {
+                memset(hu, 0, FB_MAXW * sizeof(*hu));
+                ++st->layer_hud_rows;
+            }
+            st->layer_hud_nonempty[y] = 0;
+        } else if (!same_bg || !st->layer_hud_nonempty[y] ||
+                   memcmp(st->layer_fg + off, f, FB_MAXW)) {
+            for (unsigned x = 0; x < FB_MAXW; x += 4u) {
+                uint32_t bg4, fg4;
+                memcpy(&bg4, b+x, sizeof bg4);
+                memcpy(&fg4, f+x, sizeof fg4);
+                if (bg4 == fg4) {
+                    hu[x] = hu[x+1] = hu[x+2] = hu[x+3] = 0;
+                } else {
+                    for (unsigned k = x; k < x+4u; k++)
+                        hu[k] = f[k] == b[k] ? 0u : opaque[f[k]];
+                }
+            }
+            memcpy(st->layer_fg + off, f, FB_MAXW);
+            st->layer_hud_nonempty[y] = 1;
+            ++st->layer_hud_rows;
+        }
+    }
+    memcpy(st->layer_palette, opaque, sizeof opaque);
+    st->layer_valid = 1;
+}
+
+static int ps90_make_layers(const uint8_t *pixels, const uint32_t *pal)
+{
+    ps56_state *st = os_slot(0);
+    if (!st || !st->probe_capture || !st->probe_sky_ready) return 0;
+    if (!ps115_wait_mapped(st)) {
+        st->probe_capture = 0;
+        st->probe_failed = 1;
+        return 0;
+    }
+    st->probe_fade = g_show_fade;
+    st->probe_fade_mix = g_show_to_k;
+    st->probe_fade_color = g_show_to;
+    uint8_t *base = (uint8_t *)st->probe_vb + ps90_layer_offset(st);
+    uint32_t *sky = (uint32_t *)base;
+    uint32_t *hud = (uint32_t *)(base + PS90_LAYER_BYTES);
+    if (st->probe_menu && ps113_overlay) {
+        st->layer_valid = 0;            /* different layer composition */
+        /* Texture pages and the sky use the base palette. Apply the
+           menu's hardware-palette fade once to the complete composition. */
+        st->probe_fade = ps113_menu_fade;
+        st->probe_fade_mix = 0.0f;
+        st->probe_fade_color = ps113_menu_fade_color;
+        if (ps113_menu_fade_color) {
+            st->probe_fade_mix = 1.0f - ps113_menu_fade;
+            st->probe_fade = 1.0f;
+        }
+        for (unsigned i = 0; i < FB_MAXW * FB_MAXH; i++) {
+            sky[i] = g_pal[st->probe_sky[i]] | 0xff000000u;
+            hud[i] = ps113_overlay[i] == 1 ? g_pal[pixels[i]] | 0xff000000u :
+                     ps113_overlay[i] == 2 ? 0x54000000u : 0u;
+        }
+    } else {
+        ps114_expand_layers(st, sky, hud, st->probe_sky, pixels, pal);
+    }
+    st->probe_layers_ready = 1;
+    return 1;
+}
+
+static void ps86_vertex(rsxkit_vertex *v, float x, float y, float z,
+                        float u, float t, uint32_t rgb)
+{
+    *v = (rsxkit_vertex){
+        .pos = {x, y, z, 1.0f}, .st = {u, t},
+        .rgba = {(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8),
+                 (uint8_t)rgb, 255}
+    };
+}
+
+static PS105_HOT int ps89_draw_scene(ps56_state *st, const rsxkit_view *view)
+{
+    unsigned n = st->probe_count;
+    st->probe_count = 0;
+    st->probe_capture = 0;
+    if (!n || st->probe_failed || rsxkit_lost()) return 0;
+
+    /* Stable bucket sort by texture slot. The render target is diagnostic:
+       material grouping can change ties between coplanar polygons. */
+    /* Mark visible terrain in stencil only while a puff needs the rule.
+       The second triangle copy fits in the unused tail of the sort buffer. */
+    const unsigned extra = st->probe_smoke * 3u;
+    const int terrain = extra &&
+        (n + 6u + extra) * sizeof(rsxkit_vertex) <= PS87_SORT_OFFSET;
+    const unsigned per_view = 2u*(st->probe_tex_count + 1u);
+    unsigned counts[4*(PS87_TEX_SLOTS+1)] = {0};
+    unsigned starts[4*(PS87_TEX_SLOTS+1)], next[4*(PS87_TEX_SLOTS+1)];
+    /* A triangle's bucket is invariant for this submission. Remember it
+       once and keep a compact list of translucent triangles in the
+       original order; the glass pass need not scan all opaque geometry. */
+    static uint16_t bucket_of[PS87_MAX_TRIANGLES];
+    static uint16_t translucent_id[PS87_MAX_TRIANGLES];
+    unsigned translucent_n = 0;
+    for (unsigned i = 0; i < n/3; i++) {
+        unsigned k = st->probe_slots[i];
+        if (k && st->probe_keyed[k-1u] == 2u) {
+            bucket_of[i] = UINT16_MAX;
+            translucent_id[translucent_n++] = (uint16_t)i;
+        } else {
+            const unsigned bucket =
+                (st->probe_split_y && i*3 >= st->probe_split_at ? per_view : 0u) +
+                2*k + (terrain && (st->probe_fx_flags[i] & PS95_GROUND));
+            bucket_of[i] = (uint16_t)bucket;
+            counts[bucket] += 3;
+        }
+    }
+    const unsigned buckets = per_view * (st->probe_split_y ? 2u : 1u);
+    unsigned pos = 0;
+    for (unsigned k = 0; k < buckets; k++) {
+        starts[k] = next[k] = pos;
+        pos += counts[k];
+    }
+    rsxkit_vertex *sorted = (rsxkit_vertex *)
+        ((uint8_t *)st->probe_vb + PS87_SORT_OFFSET);
+    const unsigned opaque_end = pos;
+    unsigned translucent = opaque_end;
+    unsigned fx_next = n + 6u;
+    for (unsigned i = 0; i < n/3; i++) {
+        const unsigned bucket = bucket_of[i];
+        if (bucket == UINT16_MAX) {
+            memcpy(sorted + translucent, st->probe_vb + i*3, 3*sizeof(*sorted));
+            translucent += 3;
+            if (terrain && (st->probe_fx_flags[i] & PS95_SPRITE)) {
+                memcpy(sorted + fx_next, st->probe_vb + i*3, 3*sizeof(*sorted));
+                for (unsigned q = 0; q < 3; q++)
+                    memcpy(&sorted[fx_next+q].pos[2], &sorted[fx_next+q].pad, sizeof(float));
+                fx_next += 3;
+            }
+        } else {
+            memcpy(sorted + next[bucket], st->probe_vb + i*3, 3*sizeof(*sorted));
+            next[bucket] += 3;
+        }
+    }
+    rsxkit_vertex *v = sorted + n;
+    ps86_vertex(v+0, 0, 0, 0.5f, 0, 0, 0xffffff);
+    ps86_vertex(v+1, FB_MAXW, 0, 0.5f, 1, 0, 0xffffff);
+    ps86_vertex(v+2, FB_MAXW, FB_MAXH, 0.5f, 1, 1, 0xffffff);
+    ps86_vertex(v+3, 0, 0, 0.5f, 0, 0, 0xffffff);
+    ps86_vertex(v+4, FB_MAXW, FB_MAXH, 0.5f, 1, 1, 0xffffff);
+    ps86_vertex(v+5, 0, FB_MAXH, 0.5f, 0, 1, 0xffffff);
+    __sync_synchronize();
+
+    /* First paint the original software sky, then clear depth only. */
+    const unsigned layers = st->probe_offset + ps90_layer_offset(st);
+    const int sky_ok = st->probe_layers_ready &&
+        rsxkit_target_fill(st->probe_target, layers, FB_MAXW * 4u,
+                           FB_MAXW, FB_MAXH, RSXKIT_XRGB8888) == RSXKIT_OK;
+    if (rsxkit_bind(st->probe_target, st->probe_depth,
+                    st->probe_w, st->probe_h) != RSXKIT_OK) {
+        st->probe_failed = 1;
+        ps86_log("FULL BIND FAILED", 0);
+        return 0;
+    }
+    rsxkit_clear(RSXKIT_CLEAR_DEPTH | (sky_ok ? 0 : RSXKIT_CLEAR_COLOR),
+                 0x18202b, 1.0f, NULL);
+    rsxkit_brender_mvp(NULL);
+    rsxkit_indices_disable();
+    rsxkit_vertices_color_aux(0);
+    rsxkit_affine_shade(0);
+    rsxkit_vertices(st->probe_offset + PS87_SORT_OFFSET, RSXKIT_MEM_MAIN);
+
+    rsxkit_draw d = {0};
+    d.depth = RSXKIT_DEPTH_TEST | RSXKIT_DEPTH_WRITE;
+    d.scissor[2] = st->probe_w;
+    d.scissor[3] = st->probe_h;
+    if (terrain) {
+        d.stencil = 1; /* always, replace on depth pass only */
+        d.stencil_compare_mask = d.stencil_write_mask = 0xff;
+    }
+    for (unsigned bucket = 0; bucket < buckets; bucket++) {
+        if (!counts[bucket]) continue;
+        const unsigned k = (bucket % per_view) / 2u;
+        const int lower = bucket >= per_view;
+        d.scissor[1] = lower ? st->probe_split_y : 0;
+        d.scissor[3] = st->probe_split_y && !lower ? st->probe_split_y : st->probe_h;
+        d.stencil_ref = bucket & 1u;
+        memset(d.k, 0, sizeof d.k);
+        d.ntex = k != 0;
+        d.alpha_ref = k ? 1 : 0;
+        if (k) {
+            d.tex[0] = (rsxkit_texture){
+                .offset = st->probe_offset + PS87_TEX_OFFSET +
+                          (k-1u)*PS87_TEX_BYTES,
+                .pitch = 256u*4u, .width = 256, .height = 256,
+                .location = RSXKIT_MEM_MAIN, .format = RSXKIT_ARGB8888,
+                .wrap_s = st->probe_wrap[k-1u] ? RSXKIT_WRAP_REPEAT : RSXKIT_WRAP_CLAMP,
+                .wrap_t = st->probe_wrap[k-1u] ? RSXKIT_WRAP_REPEAT : RSXKIT_WRAP_CLAMP,
+                .filter = RSXKIT_FILTER_NEAREST,
+                .xf = {1.0f/256.0f, 1.0f/256.0f, 0, 0}
+            };
+        }
+        for (int c = 0; c < 4; c++)
+            d.k[k ? RSXKIT_K_T0 : RSXKIT_K_ONE][1][c] = 1.0f;
+        unsigned first = starts[bucket], end = first + counts[bucket];
+        while (first < end) {
+            unsigned count = end - first > 1536u ? 1536u : end - first;
+            rsxkit_draw_triangles(&d, first, count);
+            first += count;
+        }
+    }
+
+    /* SMG faces blend with the opaque scene; preserve submission order
+       (the original draws these in its second pass), never write depth. */
+    rsxkit_draw glass = {0};
+    glass.ntex = 1;
+    glass.blend = RSXKIT_BLEND_ALPHA;
+    glass.depth = RSXKIT_DEPTH_TEST;
+    glass.alpha_ref = 1;
+    glass.scissor[2] = st->probe_w;
+    glass.scissor[3] = st->probe_h;
+    for (int c = 0; c < 4; c++) glass.k[RSXKIT_K_T0][1][c] = 1.0f;
+    unsigned first = opaque_end, run_slot = 0, run = 0;
+    unsigned fx_first = n+6u;
+    int run_sprite = 0, run_lower = 0;
+    for (unsigned at = 0; at <= translucent_n; at++) {
+        const unsigned i = at < translucent_n ? translucent_id[at] : n/3;
+        unsigned k = at < translucent_n ? st->probe_slots[i] : 0u;
+        int sprite = at < translucent_n && terrain && (st->probe_fx_flags[i] & PS95_SPRITE);
+        const int lower = st->probe_split_y && i*3 >= st->probe_split_at;
+        if (run && (k != run_slot || sprite != run_sprite || lower != run_lower || run >= 1536u)) {
+            glass.scissor[1] = run_lower ? st->probe_split_y : 0;
+            glass.scissor[3] = st->probe_split_y && !run_lower ? st->probe_split_y : st->probe_h;
+            glass.tex[0] = (rsxkit_texture){
+                .offset = st->probe_offset + PS87_TEX_OFFSET +
+                          (run_slot-1u)*PS87_TEX_BYTES,
+                .pitch = 256u*4u, .width = 256, .height = 256,
+                .location = RSXKIT_MEM_MAIN, .format = RSXKIT_ARGB8888,
+                .wrap_s = RSXKIT_WRAP_CLAMP, .wrap_t = RSXKIT_WRAP_CLAMP,
+                .filter = RSXKIT_FILTER_NEAREST,
+                .xf = {1.0f/256.0f, 1.0f/256.0f, 0, 0}
+            };
+            /* The actual depth on cars, scenery and sky; corrected depth
+               only on pixels owned by the drivable track. */
+            glass.stencil = run_sprite ? 2 : 0;
+            glass.stencil_ref = 1;
+            glass.stencil_compare_mask = 0xff;
+            glass.stencil_write_mask = 0;
+            glass.stencil_op = 2;
+            rsxkit_draw_triangles(&glass, first, run);
+            if (run_sprite) {
+                glass.stencil = 3;
+                rsxkit_draw_triangles(&glass, fx_first, run);
+                fx_first += run;
+            }
+            first += run;
+            run = 0;
+        }
+        if (k) { run_slot = k; run_sprite = sprite; run_lower = lower; run += 3; }
+    }
+
+    /* Alpha-test the HUD/cockpit cutout over the 3D scene, depth disabled. */
+    if (st->probe_layers_ready) {
+        rsxkit_draw hud = {0};
+        hud.ntex = 1;
+        hud.alpha_ref = 1;
+        /* The menu has an explicitly translucent bottom strip. The
+           race still uses the original alpha-tested HUD path. */
+        if (st->probe_menu) hud.blend = RSXKIT_BLEND_ALPHA;
+        hud.scissor[2] = FB_MAXW;
+        hud.scissor[3] = FB_MAXH;
+        hud.tex[0] = (rsxkit_texture){
+            .offset = layers + PS90_LAYER_BYTES,
+            .pitch = FB_MAXW * 4u, .width = FB_MAXW, .height = FB_MAXH,
+            .location = RSXKIT_MEM_MAIN, .format = RSXKIT_ARGB8888,
+            .wrap_s = RSXKIT_WRAP_CLAMP, .wrap_t = RSXKIT_WRAP_CLAMP,
+            .filter = RSXKIT_FILTER_NEAREST,
+            .xf = {1.0f, 1.0f, 0, 0}
+        };
+        for (int c = 0; c < 4; c++) hud.k[RSXKIT_K_T0][1][c] = 1.0f;
+        rsxkit_draw_triangles(&hud, n, 6);
+    }
+    /* The palette fade also applies to the GPU scene. Blend ONCE after
+       compositing sky, 3D and HUD. Combine color mix and fade to black. */
+    if (st->probe_layers_ready) {
+        const float k = fminf(1.0f, fmaxf(0.0f, st->probe_fade_mix));
+        const float f = fminf(1.0f, fmaxf(0.0f, st->probe_fade));
+        const float alpha = 1.0f - (1.0f-k)*f;
+        if (alpha > 0.0001f) {
+            rsxkit_draw fade = {0};
+            fade.blend = RSXKIT_BLEND_ALPHA;
+            fade.scissor[2] = FB_MAXW;
+            fade.scissor[3] = FB_MAXH;
+            const float scale = k*f/(255.0f*alpha);
+            for (int c = 0; c < 3; c++)
+                fade.k[RSXKIT_K_ONE][0][c] =
+                    (float)((st->probe_fade_color >> (16-8*c)) & 255u)*scale;
+            fade.k[RSXKIT_K_ONE][0][3] = alpha;
+            rsxkit_draw_triangles(&fade, n, 6);
+        }
+    }
+    /* Present the native 640x400 scene, not the software framebuffer. */
+    rsxkit_target_present(st->probe_target, NULL,
+                          (uint32_t)st->probe_w, (uint32_t)st->probe_h,
+                          view, NULL);
+    st->probe_fence = rsxkit_fence();
+    const unsigned flat = counts[0] + counts[1] +
+                          (st->probe_split_y ? counts[per_view] + counts[per_view+1] : 0u);
+    if (!st->probe_submitted) {
+        st->probe_submitted = 1;
+        ps86_log("PREVIEW SUBMITTED triangles", n / 3);
+        ps86_log("TEXTURE CACHE SLOTS", st->probe_tex_count);
+        ps86_log("TEXTURED TRIANGLES", (n - flat) / 3);
+    }
+    ++st->probe_gpu_frames;
+    if (st->probe_smoke) ++st->probe_smoke_frames;
+    if (terrain) ++st->probe_terrain_frames;
+    if (st->probe_dust) ++st->probe_dust_frames;
+    if (st->probe_dust > st->probe_dust_peak)
+        st->probe_dust_peak = st->probe_dust;
+    if (st->probe_smoke > st->probe_smoke_peak)
+        st->probe_smoke_peak = st->probe_smoke;
+    if (st->probe_shadow > st->probe_shadow_peak)
+        st->probe_shadow_peak = st->probe_shadow;
+
+    return 1;
+}
+
+/* PS3_TEST59_WAIT_TRACE */
+
+static bool ps59_wait_hook(
+    void *ctx,
+    const rsxkit_wait_info *info)
+{
+    (void)ctx;
+
+    char msg[256];
+
+    snprintf(
+        msg,
+        sizeof(msg),
+        "GPU WAIT KIND=%u LABEL=%u "
+        "EXPECTED=%u CURRENT=%u "
+        "GET=%08x PUT=%08x "
+        "ELAPSED=%llu us",
+        (unsigned)info->kind,
+        (unsigned)info->label,
+        (unsigned)info->expected,
+        (unsigned)info->current,
+        (unsigned)info->get,
+        (unsigned)info->put,
+        (unsigned long long)info->elapsed_us
+    );
+
+    ps56_error(msg);
+
+    return true;
+}
+
+
+/* PS3_TEST64_EXIT */
+
+static void ps56_shutdown(void)
+{
+
+    ps56_state *st = os_slot(0);
+
+    if (!st)
+        return;
+
+    os_slot_set(0, NULL);
+    os_slot_set(1, NULL);
+    os_slot_set(2, NULL);
+
+
+    if (st->probe_vb && !rsxkit_lost() &&
+        rsxkit_unmap_main(st->probe_vb) == RSXKIT_OK) {
+        (free)(st->probe_vb);
+        st->probe_vb = NULL;
+    }
+    /* rsxkit_shutdown owns and destroys the target and depth allocations. */
+    rsxkit_shutdown();
+
+}
+
+static void ps64_system_callback(
+    uint64_t status,
+    uint64_t param,
+    void *userdata)
+{
+    (void)param;
+    (void)userdata;
+
+    if (status == SYSUTIL_EXIT_GAME) {
+
+
+        SDL_Event event;
+
+        memset(&event, 0, sizeof(event));
+
+        event.type = SDL_QUIT;
+
+        SDL_PushEvent(&event);
+
+    }
+}
+
+static SDL_Window *ps56_window(SDL_Renderer **ren)
+{
+    ps56_state *st = os_slot(0);
+
+
+    if (st) {
+
+        rsxkit_set_wait_hook(
+            ps59_wait_hook,
+            NULL,
+            500000,
+            1000000
+        );
+
+
+
+        st->pixels = NULL;
+        st->deferred_rgb = NULL;
+        st->slot_fast_hits = 0;
+        st->width = 0;
+        st->height = 0;
+        st->frames = 0;
+        st->probe_tex_count = 0;
+        st->probe_smg_ready = 0;
+        st->probe_report_frames = 0;
+        st->probe_overflow_frames = st->probe_tri_overflow_frames = 0;
+        memset(st->probe_hint, 0, sizeof st->probe_hint);
+        st->probe_smoke = st->probe_smoke_peak = st->probe_smoke_frames = 0;
+        st->probe_smoke_miss = st->probe_sprite_other = 0;
+        st->probe_shadow = st->probe_shadow_peak = 0;
+        st->probe_dust = st->probe_dust_peak = st->probe_dust_frames = 0;
+        st->probe_terrain_frames = 0;
+        st->probe_gpu_frames = st->probe_cpu_frames = st->probe_waits = 0;
+        st->probe_wait_ticks = st->probe_wait_peak = 0;
+        st->probe_upload_frame_ticks = st->probe_upload_peak = 0;
+        st->probe_upload_total = st->probe_upload_count_peak = 0;
+        st->probe_frame_slots = st->probe_slots_peak = 0;
+        st->probe_sky_ready = st->probe_layers_ready = 0;
+        st->layer_valid = 0;
+        st->probe_last_gpu = 0;
+        st->probe_count = 0;
+        st->probe_capture = 0;
+        st->probe_menu = 0;
+        ps113_overlay = NULL;
+
+    }
+
+
+    if (!st) {
+
+
+        if (SDL_InitSubSystem(SDL_INIT_TIMER |
+                              SDL_INIT_EVENTS) != 0) {
+            ps56_error(SDL_GetError());
+            return NULL;
+        }
+
+
+        if (rsxkit_init(NULL) != 0) {
+            ps56_error("RSX INIT FAILED");
+            return NULL;
+        }
+
+
+        rsxkit_set_wait_hook(
+            ps59_wait_hook,
+            NULL,
+            500000,
+            1000000
+        );
+
+
+
+        /* PS3_TEST62_PERSISTENT_STATE */
+        st = os_keep_calloc(1, sizeof(*st));
+
+        if (!st) {
+            rsxkit_shutdown();
+            return NULL;
+        }
+
+        st->image = rsxkit_fb_create(
+            FB_MAXW, FB_MAXH + 40);
+
+        if (!st->image) {
+            ps56_error("FRAMEBUFFER CREATE FAILED");
+            free(st);
+            rsxkit_shutdown();
+            return NULL;
+        }
+
+        os_slot_set(0, st);
+        os_slot_set(1, st);
+        os_slot_set(2, st->image);
+
+        atexit(ps56_shutdown);
+
+        sysUtilRegisterCallback(
+            3,
+            ps64_system_callback,
+            NULL
+        );
+
+
+
+
+    }
+
+    if (ren)
+        *ren = (SDL_Renderer *)st;
+
+    return (SDL_Window *)st;
+}
+
+static int ps56_update(SDL_Texture *tex,
+                       const SDL_Rect *rect,
+                       const void *pixels,
+                       int pitch)
+{
+    (void)tex;
+    (void)rect;
+
+    ps56_state *st = os_slot(0);
+
+    if (!st || !pixels || pitch <= 0)
+        return -1;
+
+    st->deferred_rgb = NULL;
+    st->pixels = pixels;
+    st->width = (unsigned)pitch / sizeof(uint32_t);
+
+    return 0;
+}
+
+
+static int ps56_picture(SDL_Texture *tex,
+                        const void *pixels,
+                        int pitch,
+                        unsigned rows)
+{
+    int rc = ps56_update(tex, NULL, pixels, pitch);
+
+    if (rc == 0) {
+        ps56_state *st = os_slot(0);
+        st->height = rows;
+    }
+
+    return rc;
+}
+
+static int ps56_clear(SDL_Renderer *r)
+{
+    (void)r;
+    return 0;
+}
+
+static int ps56_copy(SDL_Renderer *r,
+                     SDL_Texture *t,
+                     const SDL_Rect *src,
+                     const SDL_Rect *dst)
+{
+    (void)r;
+    (void)t;
+    (void)src;
+    (void)dst;
+    return 0;
+}
+
+
+/* PS3_TEST80_RACE_PROFILE: race-only, one report every 120 frames.
+   No file access from the raster helper or the audio callback. */
+#if defined(OPENSCREAMER_PS3_PROFILE) && OPENSCREAMER_PS3_PROFILE
+#define PS80_PROFILE 1
+typedef struct {
+    Uint64 phys, scene, flush, clear, helper_clear, helper_fill;
+    Uint64 pre, overlay, convert, present, work;
+    unsigned steps, triangles;
+} ps80_sample;
+
+typedef struct {
+    ps80_sample sum;
+    Uint64 prev, intervals, maximum;
+    Uint64 phys_max, scene_max, flush_max, present_max;
+    unsigned frames, slow17, slow20, slow33, slow50, slow100;
+    unsigned gpu_frames, sky_rows, hud_rows, fan_reused;
+    Uint64 sort_ticks, fence_ticks, flip_ticks;
+    int view;
+} ps80_batch;
+
+static int ps80_active, ps80_in_scene;
+static ps80_sample ps80_frame;
+
+static void ps80_record(ps80_batch *batch, Uint64 start, Uint64 end,
+                        int track, int view, int lanes, int helper)
+{
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+    if (!freq) return;
+
+    /* Keep timings for different camera views separate. */
+    if (batch->frames && batch->view != view)
+        memset(batch, 0, sizeof(*batch));
+    batch->view = view;
+
+    Uint64 interval = batch->prev ? end - batch->prev : end - start;
+    batch->prev = end;
+    batch->intervals += interval;
+    if (interval > batch->maximum) batch->maximum = interval;
+    if (ps80_frame.phys > batch->phys_max) batch->phys_max = ps80_frame.phys;
+    if (ps80_frame.scene > batch->scene_max) batch->scene_max = ps80_frame.scene;
+    if (ps80_frame.flush > batch->flush_max) batch->flush_max = ps80_frame.flush;
+    if (ps80_frame.present > batch->present_max) batch->present_max = ps80_frame.present;
+    const double ms = 1000.0 / (double)freq;
+    const double elapsed = interval * ms;
+    batch->slow17 += elapsed > 17.0;
+    batch->slow20 += elapsed > 20.0;
+    batch->slow33 += elapsed > 33.333;
+    batch->slow50 += elapsed > 50.0;
+    batch->slow100 += elapsed > 100.0;
+#ifdef OPENSCREAMER_PS3
+    ps56_state *st = os_slot(0);
+    if (st && st->probe_last_gpu) {
+        ++batch->gpu_frames;
+        batch->sky_rows += st->layer_sky_rows;
+        batch->hud_rows += st->layer_hud_rows;
+        batch->fan_reused += st->fan_reused;
+        batch->sort_ticks += st->sort_ticks;
+        batch->fence_ticks += st->fence_ticks;
+        batch->flip_ticks += st->flip_ticks;
+    }
+#endif
+#define PS80_ACC(field) batch->sum.field += ps80_frame.field
+    PS80_ACC(phys); PS80_ACC(scene); PS80_ACC(flush); PS80_ACC(clear);
+    PS80_ACC(helper_clear); PS80_ACC(helper_fill);
+    PS80_ACC(pre); PS80_ACC(overlay); PS80_ACC(convert);
+    PS80_ACC(present); PS80_ACC(work);
+    PS80_ACC(steps); PS80_ACC(triangles);
+#undef PS80_ACC
+
+    if (++batch->frames < 240) return;
+    const double n = batch->frames;
+    const double unit = ms / n;
+    const ps80_sample *v = &batch->sum;
+
+#ifdef OPENSCREAMER_PS3_SINGLE_RASTER
+    FILE *f = fopen("/dev_hdd0/game/SCRM00002/USRDIR/race115.log", "a");
+#else
+    FILE *f = fopen("/dev_hdd0/game/SCRM00002/USRDIR/race115.log", "a");
+#endif
+    if (f) {
+        fprintf(f,
+            "TRACK=%d VIEW=%d SIZE=%dx%d LANES=%d HELPER=%d N=%u "
+            "FPS=%.2f FRAME_MS=%.3f MAX_MS=%.3f WORK_MS=%.3f "
+            "PRE_MS=%.3f PHYS_MS=%.3f STEPS=%.2f "
+            "SCENE_MS=%.3f FLUSH_MS=%.3f CLEAR_MS=%.3f TRIANGLES=%.1f "
+            "HELPER_CLEAR_MS=%.3f HELPER_FILL_MS=%.3f "
+            "OVERLAY_MS=%.3f CONVERT_MS=%.3f PRESENT_MS=%.3f "
+            "PHYS_MAX_MS=%.3f SCENE_MAX_MS=%.3f FLUSH_MAX_MS=%.3f PRESENT_MAX_MS=%.3f "
+            "OVER17=%u OVER20=%u SLOW33=%u SLOW50=%u SLOW100=%u\n",
+            track, view, FB_W, FB_H, lanes, helper, batch->frames,
+            batch->intervals ? n * (double)freq / batch->intervals : 0.0,
+            batch->intervals * unit, batch->maximum * ms, v->work * unit,
+            v->pre * unit, v->phys * unit, v->steps / n,
+            v->scene * unit, v->flush * unit, v->clear * unit, v->triangles / n,
+            v->helper_clear * unit, v->helper_fill * unit,
+            v->overlay * unit, v->convert * unit, v->present * unit,
+            batch->phys_max * ms, batch->scene_max * ms,
+            batch->flush_max * ms, batch->present_max * ms,
+            batch->slow17, batch->slow20, batch->slow33, batch->slow50, batch->slow100);
+        fprintf(f, "GPU=%u SKY_ROWS=%.1f HUD_ROWS=%.1f FAN_REUSE=%.1f SORT_MS=%.3f FENCE_MS=%.3f FLIP_BEGIN_MS=%.3f\n",
+            batch->gpu_frames, batch->sky_rows / (double)(batch->gpu_frames ? batch->gpu_frames : 1),
+            batch->hud_rows / (double)(batch->gpu_frames ? batch->gpu_frames : 1),
+            batch->fan_reused / (double)(batch->gpu_frames ? batch->gpu_frames : 1),
+            batch->sort_ticks * unit, batch->fence_ticks * unit, batch->flip_ticks * unit);
+        fclose(f);
+    }
+    /* Exclude this report's own disk I/O from the next sampling window. */
+    memset(batch, 0, sizeof(*batch));
+}
+#endif
+
+static void ps103_materialize_rgb(ps56_state *st)
+{
+    if (!st->deferred_rgb) return;
+    for (unsigned i = 0; i < FB_MAXW * FB_MAXH; i++)
+        st->deferred_rgb[i] = st->deferred_palette[st->deferred_indices[i]];
+    st->deferred_rgb = NULL;
+}
+
+static void ps56_present(SDL_Renderer *r)
+{
+    (void)r;
+
+    ps56_state *st = os_slot(0);
+
+    if (!st || !st->pixels || !st->image)
+        return;
+
+
+    const rsxkit_view view = {
+        RSXKIT_SCALE_FIT,
+        RSXKIT_FILTER_NEAREST,
+        4.0f / 3.0f
+    };
+
+    sysUtilCheckCallback();
+
+    rsxkit_frame_begin(0x000000);
+
+
+    /* Menus, pause and unsuccessful captures keep the old upload path. */
+    const int wanted_gpu = st->probe_capture;
+    st->probe_last_gpu = wanted_gpu && ps89_draw_scene(st, &view);
+    int rc = 0;
+    if (!st->probe_last_gpu) {
+        if (wanted_gpu) {
+            /* CPU raster was omitted already. Resume it next frame. */
+            st->probe_failed = 1;
+            ++st->probe_cpu_frames;
+            ps86_log("FULL DRAW FAILED; CPU NEXT FRAME", 0);
+        }
+        st->probe_count = 0;
+        st->probe_capture = 0;
+        ps103_materialize_rgb(st);
+        rc = rsxkit_fb_upload(st->image, st->pixels, st->width,
+                             st->height, st->width * sizeof(uint32_t),
+                             RSXKIT_XRGB8888);
+        if (rc == 0) rsxkit_fb_draw(st->image, &view, NULL);
+    }
+
+    rsxkit_frame_end();
+
+
+    if (rc != 0) {
+        ps56_error("RSX UPLOAD FAILED");
+        return;
+    }
+
+}
+
+#define SDL_RenderClear ps56_clear
+#define SDL_RenderCopy ps56_copy
+#define SDL_RenderPresent ps56_present
+
+/* PS3_TEST57_TRANSITION */
+
+/* These handles belong to RSX; session teardown must not destroy them. */
+#define SDL_DestroyTexture(t)  ((void)0)
+#define SDL_DestroyRenderer(r) ((void)0)
+#define SDL_DestroyWindow(w)   ((void)0)
+
+
+#define SDL_UpdateTexture ps56_update
+
+#define SDL_SetWindowTitle(w,t) ((void)0)
+#define SDL_GetWindowFlags(w) (0u)
+#define SDL_SetWindowFullscreen(w,f) (0)
+
+#define SDL_RenderSetLogicalSize(r,w,h) (0)
+#define SDL_RenderSetScale(r,x,y) (0)
+#define SDL_RenderSetViewport(r,v) (0)
+
+#define SDL_SetRenderDrawColor(r,a,b,c,d) (0)
+
+#define SDL_GetRendererOutputSize(r,w,h) \
+    (*(w) = rsxkit_screen_info()->width, \
+     *(h) = rsxkit_screen_info()->height, 0)
+
+#endif
+
 static SDL_Window *sys_window(SDL_Renderer **ren)
 {
+#ifdef OPENSCREAMER_PS3
+    return ps56_window(ren);
+#endif
+
     SDL_Window *win = os_slot(0);
     if (!win) {
 #ifdef MISTER_HYBRID
         SDL_SetHint("SDL_MISTER_VSYNC", "1");            /* MISTER: a picture is shown once a field */
         SDL_SetHint("SDL_MISTER_VIDEO_FORMAT", "INDEX8"); /* MISTER: and is the palette's numbers (fb) */
 #endif
-        if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return NULL; }
+        ((void)0);
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return NULL; }
         /* 4:3, as 320x200 was always meant to be shown; resizable, letterboxed */
 #ifdef MISTER_HYBRID
         /* MISTER: the window is the core's screen, as big as the picture (its
            size picks the video mode) */
         win = SDL_CreateWindow("OpenScreamer", 0, 0, FB_W, FB_H, 0);
 #else
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST19_NATIVE_FULLSCREEN */
+
+        SDL_DisplayMode mode;
+        int screen_w = 1280;
+        int screen_h = 720;
+
+        if (SDL_GetCurrentDisplayMode(0, &mode) == 0 &&
+            mode.w > 0 && mode.h > 0) {
+            screen_w = mode.w;
+            screen_h = mode.h;
+        }
+
+        {
+            char msg[128];
+            snprintf(msg, sizeof msg,
+                "220 DISPLAY MODE=%dx%d",
+                screen_w, screen_h);
+            ((void)0);
+        }
+
+        win = SDL_CreateWindow(
+            "OpenScreamer",
+            0, 0,
+            screen_w, screen_h,
+            SDL_WINDOW_FULLSCREEN);
+
+        if (!win) {
+            ((void)0);
+
+            win = SDL_CreateWindow(
+                "OpenScreamer",
+                0, 0,
+                screen_w, screen_h,
+                SDL_WINDOW_BORDERLESS);
+        }
+
+        if (win) {
+            int w, h;
+            char msg[128];
+
+            SDL_GetWindowSize(win, &w, &h);
+
+            snprintf(msg, sizeof msg,
+                "221 WINDOW=%dx%d FLAGS=%08x",
+                w, h,
+                (unsigned)SDL_GetWindowFlags(win));
+
+            ((void)0);
+        }
+#else
         win = SDL_CreateWindow("OpenScreamer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                960, 720, SDL_WINDOW_RESIZABLE);
+#endif
 #endif
 #ifdef MISTER_HYBRID
         /* MISTER: no renderer -- the picture goes straight to the window's
@@ -403,22 +1575,148 @@ static SDL_Window *sys_window(SDL_Renderer **ren)
         SDL_Renderer *r = (SDL_Renderer *)win;
         if (!win) fprintf(stderr, "no picture: %s\n", SDL_GetError());
 #else
-        SDL_Renderer *r = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC) : NULL;
+        ((void)0);
+    
+#ifdef OPENSCREAMER_PS3
+        ((void)0);
+
+        ((void)0);
+#endif
+
+        SDL_Renderer *r = win ? SDL_CreateRenderer(
+            win, -1,
+            
+#ifdef OPENSCREAMER_PS3
+            /* PS3_TEST50_NO_VSYNC */
+            SDL_RENDERER_ACCELERATED
+#else
+            SDL_RENDERER_ACCELERATED |
+            SDL_RENDERER_PRESENTVSYNC
+#endif
+
+        ) : NULL;
+
+#ifdef OPENSCREAMER_PS3
+        ((void)0);
+
+        if (!r && win) {
+            ((void)0);
+            r = SDL_CreateRenderer(
+                win, -1, SDL_RENDERER_SOFTWARE
+            );
+            ((void)0);
+        }
+
+        ((void)0);
+
+        
+        /* PS3_TEST18_FULLSCREEN */
+        if (r) {
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+            SDL_RenderClear(r);
+            SDL_RenderPresent(r);
+            ((void)0);
+        }
+
+
+#endif
+
         if (!r) fprintf(stderr, "no %s: %s\n", win ? "renderer" : "window", SDL_GetError());
         SDL_RendererInfo info;
         if (r && SDL_GetRendererInfo(r, &info) == 0)
             printf("display: %s, vsync %s\n", info.name,
                    (info.flags & SDL_RENDERER_PRESENTVSYNC) ? "on" : "NOT given by the driver");
-        if (r) SDL_RenderSetLogicalSize(r, 960, 720);
+        
+        ((void)0);
+        if (r && SDL_RenderSetLogicalSize(r, 0, 0) != 0)
+            ((void)0);
+        ((void)0);
+
 #endif
-        os_slot_set(0, win); os_slot_set(1, r);
+        
+        ((void)0);
+        os_slot_set(0, win);
+        os_slot_set(1, r);
+        ((void)0);
+
     }
     if (ren) *ren = os_slot(1);
     return win;
 }
 
+
+#ifdef OPENSCREAMER_PS3
+
+static void ps3_render_copy(
+    SDL_Renderer *ren, SDL_Texture *tex)
+{
+#ifdef OPENSCREAMER_PS3
+    return;
+#endif
+
+    int w = 0, h = 0;
+
+    SDL_RenderSetLogicalSize(ren, 0, 0);
+    SDL_RenderSetScale(ren, 1.0f, 1.0f);
+    SDL_RenderSetViewport(ren, NULL);
+
+    if (SDL_GetRendererOutputSize(ren, &w, &h) != 0 ||
+        w <= 0 || h <= 0) {
+        ((void)0);
+        return;
+    }
+
+    SDL_Rect dst;
+
+    dst.w = w;
+    dst.h = w * 3 / 4;
+
+    if (dst.h > h) {
+        dst.h = h;
+        dst.w = h * 4 / 3;
+    }
+
+    dst.x = (w - dst.w) / 2;
+    dst.y = (h - dst.h) / 2;
+
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+    SDL_RenderClear(ren);
+
+    static int last_w = 0, last_h = 0;
+
+    if (w != last_w || h != last_h) {
+        char msg[160];
+
+        snprintf(msg, sizeof msg,
+            "211 VIDEO %dx%d DST=%d,%d %dx%d",
+            w, h, dst.x, dst.y, dst.w, dst.h);
+
+        ((void)0);
+
+        last_w = w;
+        last_h = h;
+    }
+
+    SDL_RenderCopy(ren, tex, NULL, &dst);
+}
+
+#define OS_RENDER_COPY(r, t) ps3_render_copy(r, t)
+
+#else
+
+#define OS_RENDER_COPY(r, t) \
+    SDL_RenderCopy(r, t, NULL, NULL)
+
+#endif
+
 static SDL_Texture *sys_texture(int w, int h)
 {
+#ifdef OPENSCREAMER_PS3
+    (void)w;
+    (void)h;
+    return (SDL_Texture *)os_slot(2);
+#endif
+
 #ifdef MISTER_HYBRID
     if (os_slot(0)) {                                   /* MISTER: the screen follows the picture's size */
         int ww = 0, wh = 0;
@@ -431,8 +1729,22 @@ static SDL_Texture *sys_texture(int w, int h)
     int tw = 0, th = 0;
     if (tex) SDL_QueryTexture(tex, NULL, NULL, &tw, &th);
     if (tex && (tw != w || th != h)) { SDL_DestroyTexture(tex); tex = NULL; }
-    if (!tex && os_slot(1))
-        tex = SDL_CreateTexture(os_slot(1), SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    
+    if (!tex && os_slot(1)) {
+        char msg[100];
+        snprintf(msg, sizeof msg,
+            "22 CREATE TEXTURE %dx%d", w, h);
+        ((void)0);
+
+        tex = SDL_CreateTexture(
+            os_slot(1),
+            SDL_PIXELFORMAT_ARGB8888,
+            SDL_TEXTUREACCESS_STREAMING,
+            w, h);
+
+        ((void)0);
+    }
+
     os_slot_set(2, tex);
     return tex;
 }
@@ -448,8 +1760,31 @@ static void show_pixels(SDL_Texture *tex, const uint8_t *pixels, int rows)
     mister_show(os_slot(0), pixels, pal, FB_W, rows);
 #else
     static uint32_t rgb[FB_MAXW * (FB_MAXH + 40)];
+#ifdef OPENSCREAMER_PS3
+    const int layers = pixels == fb && FB_W == FB_MAXW && rows == FB_MAXH &&
+        ps90_make_layers(pixels, g_show_src);
+    if (layers) {
+        /* RSX will consume sky/HUD directly. Snapshot the indexed CPU
+           fallback instead of converting another full 32-bit image. */
+        if (ps56_picture(tex, rgb, FB_W * sizeof(uint32_t), rows) == 0) {
+            ps56_state *st = os_slot(0);
+            memcpy(st->deferred_indices, pixels, sizeof st->deferred_indices);
+            memcpy(st->deferred_palette, pal, sizeof st->deferred_palette);
+            st->deferred_rgb = rgb;
+        }
+    } else {
+        for (int i = 0; i < FB_W * rows; i++) rgb[i] = pal[pixels[i]];
+        ps56_picture(tex, rgb, FB_W * sizeof(uint32_t), rows);
+    }
+#else
     for (int i = 0; i < FB_W * rows; i++) rgb[i] = pal[pixels[i]];
-    SDL_UpdateTexture(tex, NULL, rgb, FB_W * (int)sizeof(uint32_t));
+    SDL_UpdateTexture(
+        tex, NULL, rgb, FB_W * (int)sizeof(uint32_t));
+#endif
+
+
+
+
 #endif
     g_show_fade = 1.0f; g_show_to_k = 0.0f;
 }
@@ -459,7 +1794,9 @@ static void show_pixels(SDL_Texture *tex, const uint8_t *pixels, int rows)
    slate; does not come back */
 static void os_go(int argc, const char *a1, const char *a2)
 {
+    ((void)0);
     os_next(argc, a1, a2);
+    ((void)0);
     longjmp(*g_next_part, 1);
 }
 
@@ -555,6 +1892,16 @@ static void res_fail(const char *why)
 static void res_init(void)
 {
     cfg_load();
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST78_HIRES */
+    if (!getenv("OS_RES")) {
+        g_cfg.res = 1;
+        setenv("OS_RES", "high", 1);
+    }
+#endif
+
+
     {
         const char *key[6];
         for (int k = 0; k < 6; k++) key[k] = g_cfg_key[k];
@@ -686,18 +2033,71 @@ static void sky_ready(const sky *s)
     g_sky_packed = s->pix;                           /* (the numbers as they are: nothing to make any more) */
 }
 
-static void sky_paint(const float yaw, const float pitch, const float roll,
+#ifdef OPENSCREAMER_PS3
+/* Fast paths for the common power-of-two panorama. The original signed
+   16.16 sampling coordinates are retained, including the wrap and clamp.
+   A row crossing either vertical boundary uses the original scalar loop. */
+static PS105_HOT int ps104_sky_row(uint8_t *row, const uint8_t *packed, int width,
+                         int w, int h, int ui, int vi, int du, int dv,
+                         uint8_t ground)
+{
+    if (width <= 0 || (w & (w - 1)) != 0) return 0;
+    const int first = vi >> 16;
+    const int last = (vi + (width - 1) * dv) >> 16;
+    const int mask = w - 1;
+    if (first >= h && last >= h) {
+        memset(row, ground, (size_t)width);
+        return 1;
+    }
+    if (first == last || (first <= 0 && last <= 0)) {
+        const uint8_t *src = packed + (size_t)(first < 0 ? 0 : first) * w;
+        int x = 0;
+        if (du == 32768) {
+            /* HIRES, upright: every backdrop pixel is sampled twice.
+               Preserve an odd first/last sample when the fraction asks. */
+            if (ui & 32768) {
+                row[x++] = src[(ui >> 16) & mask];
+                ui += du;
+            }
+            for (; x + 1 < width; x += 2, ui += 65536) {
+                uint8_t c = src[(ui >> 16) & mask];
+                row[x] = row[x+1] = c;
+            }
+        }
+        for (; x < width; x++, ui += du)
+            row[x] = src[(ui >> 16) & mask];
+        return 1;
+    }
+    if (first >= 0 && first < h && last >= 0 && last < h) {
+        /* No clamp/ground tests needed for the interior of the panorama. */
+        for (int x = 0; x < width; x++, ui += du, vi += dv)
+            row[x] = packed[(size_t)(vi >> 16) * w + ((ui >> 16) & mask)];
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+static PS105_HOT void sky_paint(const float yaw, const float pitch, const float roll,
                       const sky *s, float focal_x, float focal_y)
 {
     (void)focal_x;
+#ifdef OPENSCREAMER_PS3
+    const int first_row = ps106_view_top;
+    const size_t clear_at = (size_t)first_row * FB_W;
+    const size_t clear_bytes = (size_t)(ps107_race_split ? g_vh - first_row : FB_H) * FB_W;
+#else
+    const int first_row = 0;
+    const size_t clear_at = 0, clear_bytes = FB_BYTES;
+#endif
     if (getenv("OS_SKYMARK")) {                 /* a test: no backdrop but magenta, to find holes in the scene */
-        memset(fb, pal_near(0xff00ff), FB_BYTES);
+        memset(fb + clear_at, pal_near(0xff00ff), clear_bytes);
         return;
     }
     if (!s->pix) {
         /* no backdrop (Screamer 2: indoors, or the condition without one): the clear colour */
         const uint8_t clear = os_game() == 2 && g_ground_colour >= 0 ? (uint8_t)g_ground_colour : pal_near(COL_SKY_FALLBACK);
-        memset(fb, clear, FB_BYTES);
+        memset(fb + clear_at, clear, clear_bytes);
         return;
     }
     float cr = cosf(roll), sr = sinf(roll);
@@ -723,13 +2123,17 @@ static void sky_paint(const float yaw, const float pitch, const float roll,
     const uint8_t ground = g_ground_colour >= 0 ? (uint8_t)g_ground_colour : pal_near(COL_GROUND);
     const int w = s->w, h = s->h, pow2 = (w & (w - 1)) == 0;
     const int du = (int)(cr / sx * 65536.0f), dv = (int)(-sr / sx * 65536.0f);
-    for (int y = 0; y < g_vh; y++) {
+    for (int y = first_row; y < g_vh; y++) {
         uint8_t *row = fb + (size_t)y * FB_W;
         const float ax = -FB_W * 0.5f / sx, ay = (g_cy - (float)y) / sy;
         const float ux = ax * cr - ay * sr, uy = ax * sr + ay * cr;
         float fu = off + FB_W * 0.5f / sx + ux;
         fu -= floorf(fu / (float)w) * (float)w;                 /* (a whole number of times round) */
         int ui = (int)(fu * 65536.0f), vi = (int)floorf((g_cy / sy - uy - top) * 65536.0f);
+#ifdef OPENSCREAMER_PS3
+        if (ps104_sky_row(row, packed, FB_W, w, h, ui, vi, du, dv, ground))
+            continue;
+#endif
         if (dv == 0) {
             /* upright: the whole row is one row of the backdrop, or ground */
             const int v = vi >> 16;
@@ -785,17 +2189,65 @@ typedef struct {
 
 static int path_build(path *r, const char *file)
 {
+
+    /* PS3_TEST16_SPL_ENDIAN */
+    ((void)0);
+    ((void)0);
+
     FILE *f = fopen(file, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", file); return -1; }
-    static int32_t node[SPL_MAX_NODES][14];
-    int32_t hdr[2];
-    if (fread(hdr, 4, 2, f) != 2 || hdr[0] < 2 || hdr[0] > SPL_MAX_NODES ||
-        fread(node, 56, (size_t)hdr[0], f) != (size_t)hdr[0]) {
-        fclose(f);
-        fprintf(stderr, "bad spline %s\n", file);
+    if (!f) {
+        ((void)0);
+        fprintf(stderr, "cannot open %s\n", file);
         return -1;
     }
+
+    static int32_t node[SPL_MAX_NODES][14];
+    int32_t hdr[2];
+    char msg[160];
+
+    if (fread(hdr, 4, 2, f) != 2) {
+        ((void)0);
+        fclose(f);
+        return -1;
+    }
+
+    snprintf(msg, sizeof msg,
+        "173 SPL RAW COUNT=%d", (int)hdr[0]);
+    ((void)0);
+
+#ifdef OPENSCREAMER_PS3
+    for (int i = 0; i < 2; i++)
+        hdr[i] = (int32_t)__builtin_bswap32(
+            (uint32_t)hdr[i]);
+#endif
+
+    snprintf(msg, sizeof msg,
+        "174 SPL FIXED COUNT=%d", (int)hdr[0]);
+    ((void)0);
+
+    if (hdr[0] < 2 || hdr[0] > SPL_MAX_NODES) {
+        ((void)0);
+        fclose(f);
+        return -1;
+    }
+
+    if (fread(node, 56, (size_t)hdr[0], f)
+        != (size_t)hdr[0]) {
+        ((void)0);
+        fclose(f);
+        return -1;
+    }
+
     fclose(f);
+
+#ifdef OPENSCREAMER_PS3
+    for (int i = 0; i < hdr[0]; i++)
+        for (int j = 0; j < 14; j++)
+            node[i][j] = (int32_t)__builtin_bswap32(
+                (uint32_t)node[i][j]);
+#endif
+
+    ((void)0);
     int n = hdr[0];
 
     /* walk the chain finely, dropping a sample every PATH_STEP of distance */
@@ -826,7 +2278,13 @@ static int path_build(path *r, const char *file)
         k = nx;
         if (k == 0) break;
     }
+
+    snprintf(msg, sizeof msg,
+        "178 SPL SAMPLES=%d", r->count);
+    ((void)0);
+
     return r->count >= 8 ? 0 : -1;
+
 }
 
 /*
@@ -946,6 +2404,9 @@ static void path_from_road(path *r, const scene *sc)
 typedef struct {
     int type;               /* routine selector: 16, 64, 224, ... */
     int su, sv;             /* rectangle size in texels */
+#ifdef OPENSCREAMER_PS3
+    float su_scale, sv_scale;
+#endif
     int levels;             /* number of frames */
     const uint8_t *page;    /* frame 0, 256 bytes per row; NULL = untextured */
     long avail;             /* bytes readable from `page` */
@@ -955,6 +2416,9 @@ typedef struct {
 #define MAT_MAX 1024
 static material g_mat[MAT_MAX];
 static float    g_obj_zbias = 1.0f;
+#ifdef OPENSCREAMER_PS3
+static int      ps92_car_face;
+#endif
 static int      g_obj_over;     /* the object being drawn is not hidden by the road it stands in (scene_object.over) */
 static float    g_obj_ground_vy;   /* ...and the height in the view of the place it stands on (its middle) */
 static float    g_obj_eye_h;       /* ...and the camera's height over that road (over_ground) */
@@ -1035,6 +2499,10 @@ static int mlb_read(const char *path, int base)
         if (g_mat[i].type == 208) g_mat[i].type = 224;
         g_mat[i].su   = rd32(p + 8);
         g_mat[i].sv   = rd32(p + 12);
+#ifdef OPENSCREAMER_PS3
+        g_mat[i].su_scale = (float)g_mat[i].su * (1.0f / 256.0f);
+        g_mat[i].sv_scale = (float)g_mat[i].sv * (1.0f / 256.0f);
+#endif
         g_nmat = i + 1;
         if (ro <= 0 || (long)ro + 12 > len) continue;
         if (ro < table_end) table_end = ro;
@@ -1094,15 +2562,19 @@ static void view_setup(const camera *cam)
  * World (X east, Y north, Z up) -> view.  yaw is measured from +X, so forward
  * is (cos yaw, sin yaw) and RIGHT = forward x up = (sin yaw, -cos yaw).
  */
-static void to_view(const float w[3], vtx *o)
+static void to_view_delta(float dx, float dy, float dz, vtx *o)
 {
-    float dx = w[0] - g_cam.x, dy = w[1] - g_cam.y, dz = w[2] - g_cam.z;
     float fx = g_vc * dx + g_vs * dy;
     float x = g_vs * dx - g_vc * dy;
     float y = g_vcp * dz - g_vsp * fx;
     o->x = x * g_vcr + y * g_vsr;          /* lean with the camera */
     o->y = y * g_vcr - x * g_vsr;
     o->z = g_vsp * dz + g_vcp * fx;
+}
+
+static void to_view(const float w[3], vtx *o)
+{
+    to_view_delta(w[0] - g_cam.x, w[1] - g_cam.y, w[2] - g_cam.z, o);
 }
 
 /*
@@ -1228,6 +2700,11 @@ typedef struct {
     float au, av, bu, bv, cu, cv;       /* texture coordinates at each */
     const material *m;
     int   id, flat, sprite, tex_phase, env_phase;
+#ifdef OPENSCREAMER_PS3
+    int car_face;
+    float wa, wb, wc; /* homogeneous w, from original view-space z */
+    int fan_cont;     /* the preceding triangle is from the same clipped fan */
+#endif
     const uint8_t *fade;
     float zbias;
     float ground_vy, eye_h;             /* sprite: g_obj_ground_vy, g_obj_eye_h */
@@ -1260,6 +2737,13 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c,
     }
     j.au = a->u; j.av = a->v; j.bu = b->u; j.bv = b->v; j.cu = c->u; j.cv = c->v;
     j.m = m; j.id = id;
+#ifdef OPENSCREAMER_PS3
+    j.car_face = ps92_car_face;
+    j.wa = a->z * (1.0f / NEAR_Z);
+    j.wb = b->z * (1.0f / NEAR_Z);
+    j.wc = c->z * (1.0f / NEAR_Z);
+    j.fan_cont = 0;
+#endif
     j.flat = g_flat_colour; j.sprite = g_obj_over; j.zbias = g_obj_zbias; j.fade = g_fade_row; j.ground_vy = g_obj_ground_vy; j.eye_h = g_obj_eye_h;
     j.tex_phase = g_tex_phase; j.env_phase = g_env_phase;
     raster_list(&j);
@@ -1284,16 +2768,27 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
     if (!(fmaxx >= 0 && fminx <= FB_W && fmaxy >= 0 && fminy <= FB_H)) return;
     int minx = fminx < 0 ? 0 : ifloor(fminx);
     int miny = fminy < 0 ? 0 : ifloor(fminy);
+#ifdef OPENSCREAMER_PS3
+    if (miny < ps106_view_top) miny = ps106_view_top;
+#endif
     int maxx = fmaxx > FB_W - 1 ? FB_W - 1 : iceil(fmaxx);
     int maxy = fmaxy > g_vh - 1 ? g_vh - 1 : iceil(fmaxy);
 
     /* no row of this thread's, or no column, has its centre in the triangle:
        most of what is far away is like that, and needs nothing more */
+    /* PS3_TEST84_ROWSTEP */
+    int ys = fminy - 0.5f <= (float)miny
+        ? miny : iceil(fminy - 0.5f);
+
+    const int ye = fmaxy - 0.5f >= (float)maxy
+        ? maxy : ifloor(fmaxy - 0.5f);
+
+    while (ys <= ye && !(rows >> (ys & 7) & 1))
+        ys++;
+
+    if (ys > ye) return;
+
     {
-        int r0 = fminy - 0.5f <= (float)miny ? miny : iceil(fminy - 0.5f);
-        const int r1 = fmaxy - 0.5f >= (float)maxy ? maxy : ifloor(fmaxy - 0.5f);
-        while (r0 <= r1 && !(rows >> (r0 & 7) & 1)) r0++;
-        if (r0 > r1) return;
         const int c0 = fminx - 0.5f <= (float)minx ? minx : iceil(fminx - 0.5f);
         const int c1 = fmaxx - 0.5f >= (float)maxx ? maxx : ifloor(fmaxx - 0.5f);
         if (c0 > c1) return;
@@ -1343,8 +2838,6 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
     const float s_long = y2 > y0 ? (x2 - x0) / (y2 - y0) : 0.0f;
     const float s_up   = y1 > y0 ? (x1 - x0) / (y1 - y0) : 0.0f;
     const float s_low  = y2 > y1 ? (x2 - x1) / (y2 - y1) : 0.0f;
-    int ys = y0 - 0.5f <= (float)miny ? miny : iceil(y0 - 0.5f);         /* (y0 is at most FB_H here) */
-    int ye = y2 - 0.5f >= (float)maxy ? maxy : ifloor(y2 - 0.5f);         /* (and y2 at least 0) */
     const int   wraps = (m->type == 160), fbw = FB_W;
     const int   wrap_mask = pm != m ? 127 : 255;     /* (Screamer 2's reflections' map: 0x7f7f, 0xcd5a1) */
     const int   flat = j->flat, sprite = j->sprite, tie = g_tie_rule;
@@ -1354,7 +2847,10 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
     const int   fogged = fog > 0.0f;
     const int   plain = !glass && !fogged && flat < 0 && !wraps;
     const uint8_t *const fade = j->fade;
-    for (int y = ys; y <= ye; y++) {
+    const int row_stride =
+        (rows == 0x55 || rows == 0xaa) ? 2 : 1;
+
+    for (int y = ys; y <= ye; y += row_stride) {
         if (!(rows >> (y & 7) & 1)) continue;               /* another lane's row */
         const float py = (float)y + 0.5f;
         float xa = x0 + (py - y0) * s_long;
@@ -1393,9 +2889,26 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
                  depth is its bits + 0x00800000), and only a pixel within a
                  factor of two of what is there is put to the rules. */
               uint8_t *const cp = fb + pi;
+              #ifdef OPENSCREAMER_PS3
+              /* PS3_TEST83_FLOAT_DEPTH */
+              float *const zp = zb + pi;
+#else
               depth_bits *const zp = (depth_bits *)(zb + pi);
+#endif
               int16_t *const ip = idb + pi;
               for (int k_ = 0; k_ < n_; k_++, iz += diz, ui += dui, vi += dvi) {
+#ifdef OPENSCREAMER_PS3
+                  const float mine = iz * zbias;
+                  const float there = zp[k_];
+
+                  if (mine * 2.0f < there && !sprite)
+                      continue;
+
+                  if (mine <= there * 2.0f &&
+                      !depth_keep(mine, there, ip[k_],
+                          id, cm, sprite, tie, py, gvy, eh))
+                      continue;
+#else
                   union { float f; uint32_t u; } mz, tz;
                   mz.f = iz * zbias;
                   tz.u = zp[k_];
@@ -1403,6 +2916,7 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
                      whose the pixel is, which most hidden pixels are, from memory) */
                   if (mz.u + 0x00800000u < tz.u && !sprite) continue;
                   if (mz.u <= tz.u + 0x00800000u && !depth_keep(mz.f, tz.f, ip[k_], id, cm, sprite, tie, py, gvy, eh)) continue;
+#endif
                   int tu = ui >> 16, tv = vi >> 16;
                   if ((tu | tv) & ~255) {
                       tu = tu < 0 ? 0 : tu > 255 ? 255 : tu;
@@ -1414,7 +2928,11 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
                   if (keyed && idx == 0) continue;
                   if (fade) idx = fade[idx];
                   cp[k_] = (uint8_t)idx;
+#ifdef OPENSCREAMER_PS3
+                  zp[k_] = mine;
+#else
                   zp[k_] = mz.u;
+#endif
                   ip[k_] = (int16_t)id;
               }
               x += n_; pi += n_;
@@ -1551,6 +3069,317 @@ static void raster_job(const tri_job *j, int rows, int counted)      /* rows: bi
  */
 #define TRI_LIST 12288
 static tri_job g_tri[TRI_LIST];
+
+#ifdef OPENSCREAMER_PS3
+/* The original texture pages are copied into persistent GPU-visible memory.
+   Cache invalidation occurs on palette changes and race transitions; writes
+   only occur after the previous GPU fence completed. */
+static unsigned ps91_byte(float x)
+{
+    if (x <= 0.0f) return 0;
+    if (x >= 255.0f) return 255;
+    return (unsigned)(x + 0.5f);
+}
+
+/* Approximate palette-space SMG rows by RGB source-over blending. The
+   original lookup is not generally affine; this deliberately keeps the
+   original per-texel strength, without a GPU framebuffer readback. */
+static void ps91_build_smg(ps56_state *st)
+{
+    if (st->probe_smg_ready) return;
+    if (!g_have_smg || g_smg_rows < 1 ||
+        g_smg_rows > (int)(sizeof g_smg / 256u)) {
+        for (unsigned i = 0; i < 256; i++)
+            st->probe_smg_rgba[i] = 0x80000000u | (st->probe_palette[i] & 0xffffffu);
+        st->probe_smg_ready = 1;
+        return;
+    }
+    const int shift[3] = {16, 8, 0};
+    float mean[3] = {0}, variance = 0;
+    for (unsigned i = 0; i < 256; i++)
+        for (int c = 0; c < 3; c++)
+            mean[c] += (float)((st->probe_palette[i] >> shift[c]) & 255u);
+    for (int c = 0; c < 3; c++) mean[c] *= 1.0f/256.0f;
+    for (unsigned i = 0; i < 256; i++)
+        for (int c = 0; c < 3; c++) {
+            float x = (float)((st->probe_palette[i] >> shift[c]) & 255u) - mean[c];
+            variance += x*x;
+        }
+    for (int row = 0; row < g_smg_rows; row++) {
+        float to[3] = {0}, cov = 0;
+        for (unsigned i = 0; i < 256; i++) {
+            uint32_t rgb = st->probe_palette[g_smg[row*256 + i]];
+            for (int c = 0; c < 3; c++) {
+                float y = (float)((rgb >> shift[c]) & 255u);
+                float x = (float)((st->probe_palette[i] >> shift[c]) & 255u) - mean[c];
+                to[c] += y;
+                cov += x*y;
+            }
+        }
+        float a = variance > 1.0f ? 1.0f - cov/variance : 0.0f;
+        /* Ensure the measured mean is reachable with a legal RGB tint,
+           including the brightening rows which are not pure alpha blends. */
+        for (int c = 0; c < 3; c++) {
+            to[c] *= 1.0f/256.0f;
+            float delta = to[c] - mean[c];
+            float need = delta > 0.0f ? delta/fmaxf(255.0f-mean[c], 1.0f) :
+                                       -delta/fmaxf(mean[c], 1.0f);
+            if (need > a) a = need;
+        }
+        if (a > 1.0f) a = 1.0f;
+        uint32_t rgba = 0;
+        if (a > 0.002f && row != 0) {
+            rgba = ps91_byte(a*255.0f) << 24;
+            for (int c = 0; c < 3; c++)
+                rgba |= ps91_byte(mean[c] + (to[c]-mean[c])/a) << shift[c];
+        }
+        st->probe_smg_rgba[row] = rgba;
+    }
+    for (int i = g_smg_rows; i < 256; i++)
+        st->probe_smg_rgba[i] = st->probe_smg_rgba[g_smg_rows-1];
+    st->probe_smg_ready = 1;
+}
+
+/* Count distinct resident pages referenced in a frame; repeated triangles
+   do not increase the pressure counter. */
+static void ps102_pin(ps56_state *st, unsigned k)
+{
+    if (st->probe_last_use[k] != st->probe_epoch) {
+        ++st->probe_frame_slots;
+        if (st->probe_frame_slots > st->probe_slots_peak)
+            st->probe_slots_peak = st->probe_frame_slots;
+        st->probe_last_use[k] = st->probe_epoch;
+    }
+}
+
+static unsigned ps87_texture_slot(ps56_state *st, const tri_job *j)
+{
+    const material *m = j->m;
+    if (j->flat >= 0) return 0;
+    const material *pm = (m->type == 160 && g_env_mat >= 0) ? &g_mat[g_env_mat] : m;
+    if (pm->levels < 1 || pm->levels > MAT_FRAMES) return 0;
+    int fr = m->type == 160 ? (pm->levels * j->env_phase) >> 16 :
+                             (pm->levels * j->tex_phase) >> 14;
+    if (fr < 0 || fr >= pm->levels) fr = 0;
+    const uint8_t *page = pm->frame[fr];
+    long avail = pm->frame_avail[fr];
+    const unsigned wrap = m->type == 160 ? (pm != m ? 2u : 1u) : 0u;
+    if (!page || avail <= 0) return 0;
+    /* Cache kind 0=opaque, 1=cutout, 2=SMG alpha approximation. */
+    const unsigned keyed = m->type == 224 ? 2u : m->type == 64 ? 1u : 0u;
+    const uintptr_t address = (uintptr_t)page;
+    const unsigned hint = (unsigned)((address >> 4) ^ (address >> 12) ^
+        (address >> 20) ^ (keyed * 131u) ^ (wrap * 317u)) & (PS100_HASH_SIZE-1u);
+    const unsigned cached = st->probe_hint[hint];
+    if (cached && cached <= st->probe_tex_count &&
+        st->probe_pages[cached-1u] == page &&
+        st->probe_keyed[cached-1u] == keyed &&
+        st->probe_wrap[cached-1u] == wrap) {
+        ps102_pin(st, cached-1u);
+        return cached;
+    }
+    for (unsigned k = 0; k < st->probe_tex_count; k++)
+        if (st->probe_pages[k] == page && st->probe_keyed[k] == keyed &&
+            st->probe_wrap[k] == wrap) {
+            ps102_pin(st, k);
+            st->probe_hint[hint] = k+1u;
+            return k+1u;
+        }
+
+    unsigned k;
+    if (st->probe_tex_count < st->probe_capacity) {
+        k = st->probe_tex_count++;
+    } else {
+        /* Choose the least recently used slot not pinned by this frame. */
+        k = st->probe_capacity;
+        unsigned oldest = 0;
+        for (unsigned i = 0; i < st->probe_tex_count; i++) {
+            if (st->probe_last_use[i] == st->probe_epoch) continue;
+            unsigned age = st->probe_epoch - st->probe_last_use[i];
+            if (k == st->probe_capacity || age > oldest) {
+                k = i;
+                oldest = age;
+            }
+        }
+        if (k == st->probe_capacity) {
+            st->probe_full++;
+            /* At least one more distinct page was requested than fits. */
+            if (st->probe_slots_peak <= st->probe_capacity)
+                st->probe_slots_peak = st->probe_capacity + 1u;
+            return 0;
+        }
+    }
+    ps102_pin(st, k);
+    st->probe_hint[hint] = k+1u;
+    st->probe_uploads++;
+    ++st->probe_upload_total;
+    if (st->probe_uploads > st->probe_upload_count_peak)
+        st->probe_upload_count_peak = st->probe_uploads;
+    st->probe_pages[k] = page;
+    st->probe_keyed[k] = (unsigned char)keyed;
+    st->probe_wrap[k] = (unsigned char)wrap;
+    uint32_t *dst = (uint32_t *)((uint8_t *)st->probe_vb +
+                       PS87_TEX_OFFSET + k*PS87_TEX_BYTES);
+    unsigned limit = (avail > 65536L) ? 65536u : (unsigned)avail;
+    if (keyed == 2u) {
+        ps91_build_smg(st);
+        for (unsigned i = 0; i < limit; i++)
+            dst[i] = st->probe_smg_rgba[page[i]];
+        memset(dst + limit, 0, (65536u - limit)*sizeof(*dst));
+    } else if (wrap == 2u) {
+        /* 128x128 repeating reflection inside a 256-stride source page.
+           Duplicate it into all four quadrants of the GPU texture. */
+        for (unsigned y = 0; y < 128u; y++)
+            for (unsigned x = 0; x < 128u; x++) {
+                unsigned i = y * 256u + x;
+                uint32_t color = i < limit ?
+                    (0xff000000u | st->probe_palette[page[i]]) : 0u;
+                dst[i] = dst[i+128u] = dst[i+32768u] = dst[i+32896u] = color;
+            }
+    } else {
+        for (unsigned i = 0; i < limit; i++) {
+            unsigned idx = page[i];
+            dst[i] = (keyed && !idx) ? 0u :
+                     (0xff000000u | st->probe_palette[idx]);
+        }
+        memset(dst + limit, 0, (65536u - limit)*sizeof(*dst));
+    }
+    return k+1u;
+}
+
+/* TEST105: avoid staging six arrays on the PPU stack for every triangle. */
+static inline int ps105_valid(float x, float y, float iz, float u, float t)
+{
+    return isfinite(x) && isfinite(y) && isfinite(iz) &&
+           iz >= 1.0e-9f && isfinite(u) && isfinite(t);
+}
+
+static inline void ps105_pack(rsxkit_vertex *v, const tri_job *j,
+                             float x, float y, float iz, float w,
+                             float u, float t, float bias, uint32_t rgb)
+{
+    float z = 1.0f - NEAR_Z * iz * bias;
+    if (z < 0.0f) z = 0.0f;
+    if (z > 1.0f) z = 1.0f;
+    v->pos[0] = x*w; v->pos[1] = y*w;
+    v->pos[2] = z*w; v->pos[3] = w;
+    v->st[0] = u; v->st[1] = t;
+    v->rgba[0] = (uint8_t)(rgb >> 16);
+    v->rgba[1] = (uint8_t)(rgb >> 8);
+    v->rgba[2] = (uint8_t)rgb; v->rgba[3] = 255;
+    v->pad = 0;
+    if (j->sprite) {
+        const float mine = iz * j->zbias;
+        const float below = j->ground_vy -
+            (g_cy - y) / (g_focal_y * mine);
+        float gz = z;
+        if (below > -256.0f && j->eye_h > 0.0f && isfinite(below)) {
+            const float more = mine * (j->eye_h + fmaxf(below, 0.0f)) /
+                               (0.85f * j->eye_h);
+            gz = fminf(z, fmaxf(0.0f, 1.0f - NEAR_Z * more));
+        }
+        gz *= w;
+        memcpy(&v->pad, &gz, sizeof gz);
+    }
+}
+
+/* Copy projected geometry and texture coordinates; software jobs untouched. */
+static PS105_HOT void ps86_capture_jobs(const tri_job *list, int count)
+{
+    ps56_state *st = os_slot(0);
+    if (!st || !st->probe_capture) return;
+    const material *last_mat = NULL;
+    int last_tex_phase = 0, last_env_phase = 0;
+    unsigned last_slot = 0;
+    int previous = -2;
+    for (int i = 0; i < count; i++) {
+        const tri_job *j = &list[i];
+        if (st->probe_count + 3u > PS86_MAX_VERTICES) break;
+        /* SMG billboards use depth testing with a terrain-only exception. */
+        if (j->sprite && j->m->type != 224) {
+            ++st->probe_sprite_other;
+            continue;
+        }
+        /* A quad/fan's next triangle shares A and previous C. Only reuse
+           when the immediately preceding job was actually emitted, so
+           invalid geometry or cache failures cannot leak into a fan. */
+        const int reuse = j->fan_cont && previous == i-1 && i > 0 && st->probe_count >= 3u;
+        int valid = (reuse ||
+                    (ps105_valid(j->ax, j->ay, j->ia, j->au, j->av) &&
+                     ps105_valid(j->bx, j->by, j->ib, j->bu, j->bv))) &&
+                    ps105_valid(j->cx, j->cy, j->ic, j->cu, j->cv);
+        /* Preserve the reflection UV guard, including the new corner. */
+        if (j->m->type == 160) {
+            if ((!reuse && (fabsf(j->au) > 1e6f || fabsf(j->av) > 1e6f ||
+                            fabsf(j->bu) > 1e6f || fabsf(j->bv) > 1e6f)) ||
+                fabsf(j->cu) > 1e6f || fabsf(j->cv) > 1e6f) valid = 0;
+            if (!valid) ++st->probe_reflect_bad_uv;
+        }
+        if (!valid) {
+            if (j->sprite) ++st->probe_smoke_miss;
+            continue;
+        }
+        unsigned slot;
+        if (j->flat >= 0) slot = 0;
+        else if (j->m == last_mat && j->tex_phase == last_tex_phase &&
+                 j->env_phase == last_env_phase) {
+            /* The previous page remains pinned for this capture's epoch. */
+            slot = last_slot;
+            ++st->slot_fast_hits;
+        } else {
+            slot = ps87_texture_slot(st, j);
+            last_mat = j->m;
+            last_tex_phase = j->tex_phase;
+            last_env_phase = j->env_phase;
+            last_slot = slot;
+        }
+        /* A full cache must never display the old diagnostic flat colors. */
+        if (st->probe_menu && !slot && j->flat < 0) ++st->probe_full;
+        if (st->probe_full) return;
+        if (j->car_face && j->m->type == 160) {
+            ++st->probe_reflect;
+            if (!slot) ++st->probe_reflect_miss;
+        } else if (j->car_face && j->m->type == 224) ++st->probe_car224;
+        if (j->m->type == 224) {
+            if (!slot) {
+                ++st->probe_glass_miss;
+                if (j->sprite) ++st->probe_smoke_miss;
+                continue;
+            }
+            ++st->probe_glass;
+            if (j->sprite) ++st->probe_smoke;
+            /* shadow_new() uses this distinct depth bias for ASHADOW. */
+            else if (!j->car_face && fabsf(j->zbias - 1.01f) < 0.00001f)
+                ++st->probe_shadow;
+        }
+        /* Fallback color for unsupported materials or a full texture cache. */
+        const uint32_t h = (uint32_t)j->id * 2654435761u;
+        uint32_t rgb = slot ? 0xffffffu :
+            j->flat >= 0 ? st->probe_palette[j->flat & 255] :
+            0x404040u | ((h >> 8) & 0x9f9f9fu);
+        st->probe_slots[st->probe_count/3] = (uint16_t)slot;
+        st->probe_fx_flags[st->probe_count/3] =
+            (j->sprite ? PS95_SPRITE : 0u) |
+            (j->id >= 0 && (unsigned)j->id < sizeof g_obj_ground &&
+             g_obj_ground[j->id] ? PS95_GROUND : 0u);
+        rsxkit_vertex *v = st->probe_vb + st->probe_count;
+        /* Compute the common bias once, preserving the original depth. */
+        const float bias = (j->m->type == 64 ? 1.002f :
+                            j->m->type == 160 ? 0.998f :
+                            j->m->type == 224 ? 1.0001f : 1.0f) * j->zbias;
+        if (reuse) {
+            v[0] = st->probe_vb[st->probe_count-3u];
+            v[1] = st->probe_vb[st->probe_count-1u];
+        } else {
+            ps105_pack(v+0, j, j->ax, j->ay, j->ia, j->wa, j->au, j->av, bias, rgb);
+            ps105_pack(v+1, j, j->bx, j->by, j->ib, j->wb, j->bu, j->bv, bias, rgb);
+        }
+        ps105_pack(v+2, j, j->cx, j->cy, j->ic, j->wc, j->cu, j->cv, bias, rgb);
+        previous = i;
+        st->probe_count += 3;
+    }
+}
+#endif
 static int     g_tri_n, g_tri_listing;
 /*
  * LANES: four, every fourth row of the picture each.  A lane is the whole
@@ -1587,6 +3416,9 @@ static void frame_clear(float yaw, float pitch, float roll, const sky *s, float 
     /* (whose a pixel is, idb, is only ever read where something is drawn already -- a depth is
        there -- so it is not cleared: half the clearing) */
     memset(zb, 0, sizeof(float) * (size_t)(FB_W * FB_H));
+#ifdef OPENSCREAMER_PS3
+    ps104_cpu_depth_valid = 1;
+#endif
 }
 
 /*
@@ -1661,7 +3493,7 @@ static int tri_helper_run(void *arg)
             if (did_) { g_helper_time[1] += SDL_GetPerformanceCounter() - t0_; continue; }
             if (0) continue;
             if (lanes_done(h)) break;
-            if (SDL_AtomicGet(&h->closed)) SDL_CPUPauseInstruction();      /* the other thread is at the last of it */
+            if (SDL_AtomicGet(&h->closed)) OPENSCREAMER_CPU_PAUSE();      /* the other thread is at the last of it */
             else SDL_SemWait(h->wake);                                     /* more will be listed */
         }
         SDL_AtomicSet(&h->busy, 0);
@@ -1672,6 +3504,13 @@ static int tri_helper_run(void *arg)
 
 static tri_helper *tri_helper_get(void)
 {
+#if defined(OPENSCREAMER_PS3) && defined(OPENSCREAMER_PS3_SINGLE_RASTER)
+    /* PS3_TEST81: compare the existing single-threaded raster fallback
+       against the lane scheduler on the Cell PPU. No persistent helper
+       is created, including in the menus. */
+    return NULL;
+#else
+
     static tri_helper *known;                            /* (put back with a part's statics; found again in the slot) */
     if (known) return known;
     tri_helper *h = known = os_slot(3);
@@ -1685,10 +3524,19 @@ static tri_helper *tri_helper_get(void)
         known = h;
     }
     return h;
+#endif
 }
 
+#if defined(PS80_PROFILE) || defined(OPENSCREAMER_PS3)
+static void raster_flush_impl(void)
+#else
 static void raster_flush(void)
+#endif
 {
+#ifdef OPENSCREAMER_PS3
+    /* The capture wrapper has already captured these jobs. */
+    if (ps89_gpu_only()) { g_tri_n = 0; return; }
+#endif
     tri_helper *h = tri_helper_get();
     if (!h) {
         for (int i = 0; i < g_tri_n; i++) raster_job(&g_tri[i], ROWS_ALL, 1);
@@ -1703,9 +3551,9 @@ static void raster_flush(void)
     SDL_AtomicSet(&h->listed, g_tri_n);
     SDL_AtomicSet(&h->closed, 1);
     SDL_SemPost(h->wake);
-    while (SDL_AtomicGet(&h->before) == 1) SDL_CPUPauseInstruction();
+    while (SDL_AtomicGet(&h->before) == 1) OPENSCREAMER_CPU_PAUSE();
     while (!lanes_done(h))
-        if (!lane_work(h, 1, (g_lanes + 1) / 2)) { SDL_CPUPauseInstruction();
+        if (!lane_work(h, 1, (g_lanes + 1) / 2)) { OPENSCREAMER_CPU_PAUSE();
 #ifdef MISTER_HYBRID
             mister_stat[3]++;
 #endif
@@ -1714,11 +3562,70 @@ static void raster_flush(void)
     g_tri_n = 0;
 }
 
+#if defined(PS80_PROFILE) || defined(OPENSCREAMER_PS3)
+static void raster_flush(void)
+{
+#ifdef PS80_PROFILE
+    Uint64 start = 0;
+    if (ps80_in_scene) {
+        start = SDL_GetPerformanceCounter();
+        ps80_frame.triangles += (unsigned)g_tri_n;
+    }
+#endif
+#ifdef OPENSCREAMER_PS3
+    /* A complete list is still available here, before HUD composition.
+       If capacity is exceeded, render this frame in software instead of
+       displaying false-colored or missing geometry. Retry RSX next frame.
+       A full triangle list may have another batch, so switch before capture. */
+    if (ps89_gpu_only()) {
+        ps56_state *st = os_slot(0);
+        const int tri_overflow = g_tri_n >= TRI_LIST ||
+            (unsigned)g_tri_n > PS87_MAX_TRIANGLES ||
+            st->probe_count + 3u*(unsigned)g_tri_n > PS86_MAX_VERTICES;
+        const int gpu_ready = !tri_overflow && ps115_wait_mapped(st);
+        if (gpu_ready) ps86_capture_jobs(g_tri, g_tri_n);
+        if (!gpu_ready || st->probe_full) {
+            if (tri_overflow || st->probe_full) {
+                unsigned *counter = tri_overflow ? &st->probe_tri_overflow_frames :
+                                                  &st->probe_overflow_frames;
+                if (++*counter == 1u || *counter % 120u == 0u)
+                    ps86_log(tri_overflow ? "CPU TRIANGLE LIMIT frames" :
+                             "CPU TEXTURE LIMIT frames", *counter);
+            } else {
+                st->probe_failed = 1;
+            }
+            ++st->probe_cpu_frames;
+            st->probe_capture = 0;
+            st->probe_count = 0;
+            st->probe_layers_ready = 0;
+            /* No software depth was cleared for this GPU frame. */
+            if (!ps104_cpu_depth_valid) {
+                memset(zb, 0, sizeof(float) * (size_t)(FB_W * FB_H));
+                ps104_cpu_depth_valid = 1;
+            }
+            for (int i = 0; i < g_tri_n; i++)
+                raster_job(&g_tri[i], ROWS_ALL, 1);
+            g_tri_n = 0;
+        }
+    }
+#endif
+    raster_flush_impl();
+#ifdef PS80_PROFILE
+    if (ps80_in_scene)
+        ps80_frame.flush += SDL_GetPerformanceCounter() - start;
+#endif
+}
+#endif
+
 static void raster_list(const tri_job *j)
 {
     if (!g_tri_listing) { raster_job(j, ROWS_ALL, 1); return; }
     if (g_tri_n == TRI_LIST) raster_flush();
     g_tri[g_tri_n++] = *j;
+#ifdef OPENSCREAMER_PS3
+    /* No PPU helper may consume a GPU-only list. */
+    if (ps89_gpu_only()) return;
+#endif
     tri_helper *h = tri_helper_get();
     if (!h) return;
     if (!SDL_AtomicGet(&h->busy)) {                      /* the first of a list: the helper starts */
@@ -1736,7 +3643,7 @@ static void raster_list(const tri_job *j)
     }
 }
 
-static void draw_poly_view(const vtx *in, int n, const material *m, int id);
+static PS105_HOT void draw_poly_view(const vtx *in, int n, const material *m, int id);
 
 static void draw_poly(float w[][3], float uv[][2], int n,
                       const material *m, int id)
@@ -1763,7 +3670,7 @@ static inline void fade_for(const vtx *in, int n)
     if (range > 0.0f) g_fade_row = g_dpt + (((int)(d * 16384.0f / range) & 0x3f80) >> 6) * 256;
 }
 
-static void draw_poly_view(const vtx *in, int n, const material *m, int id)
+static PS105_HOT void draw_poly_view(const vtx *in, int n, const material *m, int id)
 {
     vtx out[10];
     int no = 0;
@@ -1847,7 +3754,7 @@ static void place(const scene_object *so, float c, float s, const vec3 *l,
  * distance that is half of all there are -- and the others listed as they
  * are, with no more dividing.
  */
-static void emit_face(const vtx *in, float prj[][3], int nc, unsigned any, const material *m, int id)
+static PS105_HOT void emit_face(const vtx *in, float prj[][3], int nc, unsigned any, const material *m, int id)
 {
     if (any & 3) { draw_poly_view(in, nc, m, id); return; }
     float x0 = prj[0][0], x1 = x0, y0 = prj[0][1], y1 = y0;
@@ -1863,12 +3770,23 @@ static void emit_face(const vtx *in, float prj[][3], int nc, unsigned any, const
     fade_for(in, nc);
     tri_job j;
     j.m = m; j.id = id;
+#ifdef OPENSCREAMER_PS3
+    j.car_face = ps92_car_face;
+#endif
     j.flat = g_flat_colour; j.sprite = g_obj_over; j.zbias = g_obj_zbias; j.fade = g_fade_row; j.ground_vy = g_obj_ground_vy; j.eye_h = g_obj_eye_h;
     j.tex_phase = g_tex_phase; j.env_phase = g_env_phase;
     j.ax = prj[0][0]; j.ay = prj[0][1]; j.ia = prj[0][2]; j.au = in[0].u; j.av = in[0].v;
+#ifdef OPENSCREAMER_PS3
+    j.wa = in[0].z * (1.0f / NEAR_Z);
+#endif
     for (int k = 1; k + 1 < nc; k++) {
         j.bx = prj[k][0]; j.by = prj[k][1]; j.ib = prj[k][2]; j.bu = in[k].u; j.bv = in[k].v;
         j.cx = prj[k + 1][0]; j.cy = prj[k + 1][1]; j.ic = prj[k + 1][2]; j.cu = in[k + 1].u; j.cv = in[k + 1].v;
+#ifdef OPENSCREAMER_PS3
+        j.wb = in[k].z * (1.0f / NEAR_Z);
+        j.wc = in[k+1].z * (1.0f / NEAR_Z);
+        j.fan_cont = k > 1;
+#endif
         raster_list(&j);
     }
 }
@@ -1891,7 +3809,7 @@ static scene_object g_car[MAX_CARS];
 static int          g_ncar;
 static const scene_object *g_hide;     /* not drawn: the player's car, seen from inside */
 
-static void draw_object(const scene_object *so, int id, int pass,
+static PS105_HOT void draw_object(const scene_object *so, int id, int pass,
                         const camera *cam)
 {
     const mesh *mm = so->m;
@@ -1899,6 +3817,9 @@ static void draw_object(const scene_object *so, int id, int pass,
     g_obj_zbias = (so->zbias > 0.0f) ? so->zbias : 1.0f;
     g_obj_sprite = so->sprite;
     g_obj_over = so->over;
+#ifdef OPENSCREAMER_PS3
+    ps92_car_face = so->pose != NULL;
+#endif
     g_env_phase = so->pose ? so->pose->env : 0;
     /* the camera's right and up, for the reflections */
     float dx = so->x - cam->x, dy = so->y - cam->y, dz = so->z - cam->z;
@@ -1907,7 +3828,8 @@ static void draw_object(const scene_object *so, int id, int pass,
     /* nothing of this object in this pass (the see-through faces are few):
        found out once for each object, the first time it is near enough */
     static unsigned char has[4096 + MAX_OBJS + 8];       /* bit 0 known, 1 solid faces, 2 see-through ones */
-    const int piece = g_scene && so >= g_scene->obj && so < g_scene->obj + g_scene->count;
+    const int piece = !g_menu_geometry && g_scene &&
+        so >= g_scene->obj && so < g_scene->obj + g_scene->count;
     const int sorted = piece && id >= 0 && id < (int)sizeof has && mm;     /* (only the track's pieces: a car's number can go to another car) */
     if (sorted) {
         if (!has[id]) {
@@ -1954,7 +3876,7 @@ static void draw_object(const scene_object *so, int id, int pass,
     /* the pieces of the track do not turn: their sines are worked out once */
     static const scene *known;
     static float *piece_cos, *piece_sin;
-    if (known != g_scene && g_scene) {
+    if (!g_menu_geometry && known != g_scene && g_scene) {
         known = g_scene;
         piece_cos = malloc(sizeof(float) * (size_t)(g_scene->count + 1));
         piece_sin = malloc(sizeof(float) * (size_t)(g_scene->count + 1));
@@ -2023,7 +3945,11 @@ static void draw_object(const scene_object *so, int id, int pass,
             float prj[4][3];
             int ok = 1;
             unsigned all = 0x3f, any = 0;                /* bits: 1 behind the eye, 2 beyond the far plane, 4 8 16 32 off a side */
+#ifdef OPENSCREAMER_PS3
+            const float su = mat->su_scale, sv = mat->sv_scale;
+#else
             const float su = (float)mat->su * (1.0f / 256.0f), sv = (float)mat->sv * (1.0f / 256.0f);
+#endif
             for (int k = 0; k < nc; k++) {
                 const int vi = mm->idx[fi][k];
                 if (vi < 0) { ok = 0; break; }
@@ -2184,34 +4110,45 @@ static void draw_object(const scene_object *so, int id, int pass,
         const int mirror = (mat->type == 160 && blk->has_vnormal);
         if (!so->sprite && bi >= 0 && bi < 32) {
             if (q_block_at[bi] != q_stamp) {
+                /* PS3_TEST101: transform the three unit directions without
+                   any translation. Subtracting two nearly equal world
+                   positions to recover a unit direction loses precision
+                   on the large track coordinates and makes the car jitter. */
                 static const float unit[4][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
-                float img[4][3];
                 for (int a = 0; a < 4; a++) {
+                    const int origin = a == 0;
                     vec3 lv = { unit[a][0], unit[a][1], unit[a][2] };
                     if (wheel) {
-                        float x = lv.x - blk->ox, y = lv.y - blk->oy, z = lv.z - blk->oz;
+                        const float ox = origin ? blk->ox : 0.0f;
+                        const float oy = origin ? blk->oy : 0.0f;
+                        const float oz = origin ? blk->oz : 0.0f;
+                        float x = lv.x - ox, y = lv.y - oy, z = lv.z - oz;
                         float y2 = y * wcs - z * wsn, z2 = z * wcs + y * wsn;
-                        lv.x = blk->ox + x * scs + z2 * ssn;
-                        lv.y = blk->oy + y2 + wup;
-                        lv.z = blk->oz + z2 * scs - x * ssn;
+                        lv.x = ox + x * scs + z2 * ssn;
+                        lv.y = oy + y2 + (origin ? wup : 0.0f);
+                        lv.z = oz + z2 * scs - x * ssn;
                     }
                     if (body) {
                         float y = lv.y * bpc - lv.z * bps, z = lv.z * bpc + lv.y * bps;
                         float x = lv.x * brc - y * brs;
-                        lv.y = y * brc + lv.x * brs - so->pose->body_drop;
+                        lv.y = y * brc + lv.x * brs - (origin ? so->pose->body_drop : 0.0f);
                         lv.x = x; lv.z = z;
                     }
-                    float wp[3];
+                    const vec3 tv = tilt(so, &lv);
+                    float dx = tv.x * c - tv.z * sn;
+                    float dy = tv.x * sn + tv.z * c;
+                    float dz = tv.y;
+                    if (origin) {
+                        dx += so->x - g_cam.x;
+                        dy += so->y - g_cam.y;
+                        dz += so->z - g_cam.z;
+                    }
                     vtx o;
-                    place(so, c, sn, &lv, wp);
-                    to_view(wp, &o);
-                    img[a][0] = o.x; img[a][1] = o.y; img[a][2] = o.z;
-                }
-                for (int a = 0; a < 3; a++) {
-                    q_m[bi][a][0] = img[a + 1][0] - img[0][0];
-                    q_m[bi][a][1] = img[a + 1][1] - img[0][1];
-                    q_m[bi][a][2] = img[a + 1][2] - img[0][2];
-                    q_m[bi][3][a] = img[0][a];
+                    to_view_delta(dx, dy, dz, &o);
+                    const int row = origin ? 3 : a - 1;
+                    q_m[bi][row][0] = o.x;
+                    q_m[bi][row][1] = o.y;
+                    q_m[bi][row][2] = o.z;
                 }
                 /* the eye's place in the block's own frame (the turn undone: its rows are at right angles) */
                 for (int a = 0; a < 3; a++)
@@ -2235,7 +4172,11 @@ static void draw_object(const scene_object *so, int id, int pass,
             float prj[4][3];
             int ok = 1;
             unsigned all = 0x3f, any = 0;
+#ifdef OPENSCREAMER_PS3
+            const float su = mat->su_scale, sv = mat->sv_scale;
+#else
             const float su = (float)mat->su * (1.0f / 256.0f), sv = (float)mat->sv * (1.0f / 256.0f);
+#endif
             const float rk = (mirror && g_env_mat >= 0) ? 16.0f : 1.0f;     /* (Screamer 2's reflections: see the long way below) */
             for (int k = 0; k < nc; k++) {
                 const int vi = mm->idx[fi][k];
@@ -2429,9 +4370,18 @@ static void render_scene(const camera *cam, const sky *s)
     }
     MISTER_MARK(0);
     {
+        #ifdef OPENSCREAMER_PS3
+        /* PS3_TEST82_LANES2 */
+        const int want = 2;
+#else
         const int want = getenv("OS_LANES") ? atoi(getenv("OS_LANES")) : 4;
+#endif
         g_lanes = (want == 2 || want == 3 || want == 8) ? want : 4;
+#ifdef OPENSCREAMER_PS3
+        tri_helper *h = ps89_gpu_only() ? NULL : tri_helper_get();
+#else
         tri_helper *h = tri_helper_get();
+#endif
         if (h && !SDL_AtomicGet(&h->busy)) {
             sky_ready(s);
             h->yaw = cam->yaw; h->pitch = cam->pitch; h->roll = cam->roll;
@@ -2443,8 +4393,28 @@ static void render_scene(const camera *cam, const sky *s)
             SDL_AtomicSet(&h->before, 1);
             SDL_AtomicSet(&h->busy, 1);
             SDL_SemPost(h->wake);
-        } else
-            frame_clear(cam->yaw, cam->pitch, cam->roll, s, g_focal_x, g_focal_y);
+        } else {
+#ifdef PS80_PROFILE
+            const Uint64 clear_began = ps80_in_scene ? SDL_GetPerformanceCounter() : 0;
+#endif
+#ifdef OPENSCREAMER_PS3
+            if (ps89_gpu_only()) {
+                /* RSX clears its own depth. Do not write a second 1 MiB
+                   software depth image unless we actually fall back. */
+                sky_paint(cam->yaw, cam->pitch, cam->roll, s, g_focal_x, g_focal_y);
+                ps104_cpu_depth_valid = 0;
+                /* Cockpit cameras may leave rows below the 3D viewport. */
+                if (!ps107_race_split && g_vh >= 0 && g_vh < FB_H)
+                    memset(fb + g_vh * FB_W, 0, (FB_H - g_vh) * FB_W);
+                ps90_save_sky();
+            } else
+#endif
+                frame_clear(cam->yaw, cam->pitch, cam->roll, s, g_focal_x, g_focal_y);
+#ifdef PS80_PROFILE
+            if (ps80_in_scene)
+                ps80_frame.clear += SDL_GetPerformanceCounter() - clear_began;
+#endif
+        }
     }
     MISTER_MARK(1);
     view_setup(cam);
@@ -2465,9 +4435,31 @@ static void render_scene(const camera *cam, const sky *s)
         }
     }
     /* pass 0: everything solid; pass 1: the see-through materials on top */
+#ifdef OPENSCREAMER_PS3
+    /* Both passes share the same camera and static track pieces. Reuse
+       the distance filter, preserving the original object order. */
+    static unsigned short near_id[SCENE_MAX_OBJ];
+    int near_n = -1;
+    if (ps89_gpu_only() && near_at && g_scene->count <= SCENE_MAX_OBJ) {
+        near_n = 0;
+        for (int o = 0; o < g_scene->count; o++) {
+            const float dx = near_at[o][0] - cam->x, dy = near_at[o][1] - cam->y, dz = near_at[o][2] - cam->z;
+            const float lim = g_drawdist + near_at[o][3];
+            if (dx * dx + dy * dy + dz * dz > lim * lim * 1.001f) continue;
+            near_id[near_n++] = (unsigned short)o;
+        }
+    }
+#endif
     for (int pass = 0; pass < 2; pass++) {
+#ifdef OPENSCREAMER_PS3
+        const int candidates = near_n >= 0 ? near_n : g_scene->count;
+        for (int at = 0; at < candidates; at++) {
+            const int o = near_n >= 0 ? near_id[at] : at;
+            if (near_n < 0 && near_at) {
+#else
         for (int o = 0; o < g_scene->count; o++) {
             if (near_at) {
+#endif
                 const float dx = near_at[o][0] - cam->x, dy = near_at[o][1] - cam->y, dz = near_at[o][2] - cam->z;
                 const float lim = g_drawdist + near_at[o][3];
                 if (dx * dx + dy * dy + dz * dz > lim * lim * 1.001f) continue;
@@ -2642,6 +4634,12 @@ static void describe_under_crosshair(void)
         if (py < 0) py = 0;
         if (py >= FB_H) py = FB_H - 1;
     } else { px = FB_W / 2; py = (int)g_cy; }
+#ifdef OPENSCREAMER_PS3
+    if (!ps104_cpu_depth_valid) {
+        printf("software depth unavailable for RSX frame\n");
+        return;
+    }
+#endif
     int id = zb[py * FB_W + px] > 0.0f ? idb[py * FB_W + px] : -1;          /* (no depth: nobody's, whatever idb says) */
     if (id < 0 || !g_scene) {
         printf("nothing under the crosshair (sky)\n");
@@ -3082,6 +5080,8 @@ int s2p_nearest(int walls, int x, int y, float rec[7])
             }
         }
     if (found < 0) return 0;
+
+
     if (walls) {
         const scene_wall *w = &g_scene->wall[found];
         rec[0] = w->angle; rec[1] = w->x; rec[2] = w->y; rec[3] = w->x1; rec[4] = w->y1; rec[5] = w->x2; rec[6] = w->y2;
@@ -3264,6 +5264,14 @@ static void s2_puffs_show(float t)
 {
     s2_puff p[S2_PUFFS];
     const int n = g_s2_npuff ? s2_puffs(p, g_s2_npuff) : 0;
+#ifdef OPENSCREAMER_PS3
+    ps56_state *fx = os_slot(0);
+    if (fx) {
+        fx->probe_dust = 0;
+        for (int i = 0; i < n; i++)
+            if (p[i].kind == 2) ++fx->probe_dust;
+    }
+#endif
     g_dbg_quad = getenv("OS_S2PUFFQUAD") != NULL;
     if (getenv("OS_S2PUFFLOG")) {                              /* a test: the puffs that are on, by car */
         int by[S2_CARS] = { 0 };
@@ -3557,6 +5565,13 @@ static float s2_every(void) { return 1.0f / s2_hz(); }         /* seconds betwee
 
 static s2_car_state    g_s2_was[S2_CARS], g_s2_is[S2_CARS];
 static s2_camera_state g_s2_cam_was, g_s2_cam_is;
+#ifdef OPENSCREAMER_PS3
+static s2_camera_state ps107_cam2_was, ps107_cam2_is;
+static int ps107_combat_active(void)
+{
+    return g_s2_on == 2 && (s2_mode & 0x40) && !s2_player_done();
+}
+#endif
 
 static void s2_race_read(void)
 {
@@ -3576,6 +5591,12 @@ static void s2_race_read(void)
         for (int i = 0; i < na; i++) if (an[i].id >= 0 && an[i].id < 40) { g_s2_anim_is[an[i].id].on = 1; g_s2_anim_is[an[i].id].s = an[i]; }
     }
     g_s2_cam_was = g_s2_cam_is; s2_camera(&g_s2_cam_is);
+#ifdef OPENSCREAMER_PS3
+    if (g_s2_on == 2 && (s2_mode & 0x40)) {
+        ps107_cam2_was = ps107_cam2_is;
+        s2_camera2(&ps107_cam2_is);
+    }
+#endif
     g_s2_mir_was = g_s2_mir_is; g_s2_mir_was_ok = g_s2_mir_is_ok;
     g_s2_mir_is_ok = s2_mirror(&g_s2_mir_is);
 }
@@ -3583,35 +5604,87 @@ static void s2_race_read(void)
 static void s2_rumble_step(float dt);
 
 /* one frame of the game's race */
+
 static void s2_race_step(void)
 {
+#ifdef PS80_PROFILE
+    const Uint64 ps80_start = ps80_active ? SDL_GetPerformanceCounter() : 0;
+#endif
+
     if (s2_mode & 0x80) s2_attract_step();               /* (the attract race: the game drives every car) */
     if (getenv("OS_S2ROBOT")) {                          /* a test: the game's driver has the player's car for so many frames */
         static int f, said;
         s2_robot(f++ < atoi(getenv("OS_S2ROBOT")));
         if (!said && s2_laps_done(0) > 0) { said = 1; printf("s2: the player's car has done a lap at frame %d\n", f); }
     }
-    s2_frame_times(s2_every());                          /* (the race's clock goes by the time itself, the routines by the eased step) */
+    s2_frame_times(s2_every());
+
     s2_frame(s2_step());
     s2_race_read();
     s2_rumble_step(s2_every());
-    snd_render(s2_every());                              /* (only for OS_SNDWAV: the mix written to a file) */
+    snd_render(s2_every());
     if (getenv("OS_S2LOG")) {                            /* a test: every frame, every car's place and speed */
         static int f;
         printf("f %d touch %d view %d shot %d cam %d %d %d", f++, s2_touched(), g_s2_cam_is.view, g_s2_cam_is.shot, g_s2_cam_is.x, g_s2_cam_is.y, g_s2_cam_is.height);
         for (int k = 0; k < g_s2_on; k++) printf(" | %d %d %.1f", g_s2_is[k].x, g_s2_is[k].y, (double)g_s2_is[k].speed);
         printf("\n");
     }
+#ifdef PS80_PROFILE
+    if (ps80_active) {
+        ps80_frame.phys += SDL_GetPerformanceCounter() - ps80_start;
+        ps80_frame.steps++;
+    }
+#endif
 }
+
+
+#ifdef OPENSCREAMER_PS3
+/* PS3_TEST41_ANGLE_GUARD */
+
+static int ps3_angle_valid(float v)
+{
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+#endif
 
 static float s2_half_turn(float a)
 {
+#ifdef OPENSCREAMER_PS3
+    if (!ps3_angle_valid(a))
+        return 0.0f;
+
+    if (a > 100.0f || a < -100.0f)
+        a = fmodf(a, 2.0f * (float)M_PI);
+#endif
+
     while (a >  (float)M_PI) a -= 2 * (float)M_PI;
     while (a < -(float)M_PI) a += 2 * (float)M_PI;
     return a;
 }
 static float s2_between(float a, float b, float t) { return a + (b - a) * t; }
-static float s2_angle_between(float a, float b, float t) { return a + s2_half_turn(b - a) * t; }
+
+static float s2_angle_between(float a, float b, float t)
+{
+#ifdef OPENSCREAMER_PS3
+    if (!ps3_angle_valid(a))
+        a = ps3_angle_valid(b) ? b : 0.0f;
+
+    if (!ps3_angle_valid(b))
+        b = a;
+
+    if (!ps3_angle_valid(t))
+        t = 1.0f;
+
+    a = s2_half_turn(a);
+    b = s2_half_turn(b);
+#endif
+
+    return a + s2_half_turn(b - a) * t;
+}
+
 
 /* the cars where the game's routines have them, `t` of the way from the frame before to the
    last: a car's place is car +0x4d8 (x, height, y), its heading +0x4e8 with forward =
@@ -3642,7 +5715,11 @@ static void shot_report(const char *ppm, const camera *cam)
     for (int i = 0; i < nid; i++) { box[4 * i] = box[4 * i + 1] = 1 << 30; box[4 * i + 2] = box[4 * i + 3] = -1; }
     for (int y = 0; y < FB_H; y++)
         for (int x = 0; x < FB_W; x++) {
-            const int id = zb[y * FB_W + x] > 0.0f ? idb[y * FB_W + x] : -1;      /* (no depth: nobody's, whatever idb says) */
+            const int id =
+#ifdef OPENSCREAMER_PS3
+                !ps104_cpu_depth_valid ? -1 :
+#endif
+                zb[y * FB_W + x] > 0.0f ? idb[y * FB_W + x] : -1;      /* (no depth: nobody's, whatever idb says) */
             if (id < 0 || id >= nid) continue;
             cnt[id]++;
             if (x < box[4 * id]) box[4 * id] = x; if (y < box[4 * id + 1]) box[4 * id + 1] = y;
@@ -3743,6 +5820,8 @@ static int g_s2_view = 0;                                    /* (a race starts i
 static void s2_camera_show(camera *cam, float t)
 {
     const s2_camera_state *a = &g_s2_cam_was, *b = &g_s2_cam_is;
+
+
     /* a change of view is at once, and so is a cut from one trackside camera to the next */
     if (a->view != b->view || (b->view == 1 && a->shot != b->shot)) t = 1.0f;
     /* the night's and the fog's distances are the view's (0x12d31: nearer in view 1 at night) */
@@ -3780,10 +5859,60 @@ static int g_s2_mirror_have, g_s2_mirror_w, g_s2_mirror_h;
 static uint8_t  g_s2_mirror_px[(FB_MAXW / 2) * 100];
 static int16_t g_s2_mirror_frame[FB_MAXW * FB_MAXH];
 
+#ifdef OPENSCREAMER_PS3
+static void ps107_render_combat(const camera *cam, const sky *sk)
+{
+    camera other = *cam;
+    const s2_camera_state *a = &ps107_cam2_was, *b = &ps107_cam2_is;
+    float t = g_s2_show_t;
+    if (a->view != b->view || (b->view == 1 && a->shot != b->shot)) t = 1.0f;
+    other.x = s2_between((float)a->x, (float)b->x, t);
+    other.y = s2_between((float)a->y, (float)b->y, t);
+    other.z = s2_between((float)a->height, (float)b->height, t);
+    const float h = s2_angle_between(a->angle[1], b->angle[1], t);
+    other.yaw = atan2f(-cosf(h), sinf(h));
+    other.pitch = s2_half_turn(s2_angle_between(a->angle[0], b->angle[0], t));
+    other.roll = -s2_half_turn(s2_angle_between(a->angle[2], b->angle[2], t));
+    const int saved_vh = g_vh, saved_top = ps106_view_top;
+    const float saved_cy = g_cy, saved_fx = g_focal_x, saved_fy = g_focal_y;
+    const scene_object *saved_hide = g_hide;
+    ps56_state *st = os_slot(0);
+    const int wanted = ps89_gpu_only();
+    const int half = FB_H / 2;
+    ps107_race_split = 1;
+    g_focal_x *= 0.75f; g_focal_y *= 0.75f;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (ps89_gpu_only()) st->probe_split_y = half;
+        ps106_view_top = 0; g_vh = half; g_cy = EYE_LINE * half;
+        g_hide = NULL;
+        render_frame(cam, sk);
+        if (ps89_gpu_only()) st->probe_split_at = st->probe_count;
+        ps106_view_top = half; g_vh = FB_H; g_cy = half + EYE_LINE*(FB_H-half);
+        render_frame(&other, sk);
+        /* If either view overflowed, redo BOTH in software so a GPU-only
+           first half is never reused as an incomplete CPU fallback. */
+        if (!wanted || ps89_gpu_only() || attempt) break;
+    }
+    ps107_race_split = 0;
+    ps106_view_top = saved_top; g_vh = saved_vh; g_cy = saved_cy;
+    g_hide = saved_hide;
+    g_focal_x = saved_fx; g_focal_y = saved_fy;
+
+}
+#endif
+
 static void s2_render(const camera *cam, const sky *sk)
 {
+
     g_s2_mirror_have = 0;
+
+#ifdef OPENSCREAMER_PS3
+    if (ps107_combat_active()) { ps107_render_combat(cam, sk); return; }
+    if (0) {
+#else
     if (g_s2_on && g_s2_mirror_on && g_s2_mir_is_ok) {
+#endif
+
         const s2_camera_state m = g_s2_mir_is, *b = &g_s2_mir_is, *a = g_s2_mir_was_ok ? &g_s2_mir_was : b;
         const float t = g_s2_show_t;
         camera mc = *cam;
@@ -4977,26 +7106,85 @@ static struct { int on; float x, y, z, yaw, pitch, roll; } g_swoop;
 static int16_t g_cockpit[FB_MAXW * FB_MAXH];
 static int     g_have_cockpit;
 
+
+/* PS3_TEST45_PKC_ENDIAN */
+
 static int pkc_load(const char *file, int16_t *out)
 {
-    for (int i = 0; i < ART_W * ART_H; i++) out[i] = -1;
+    const long total = (long)ART_W * ART_H;
+
+    for (long i = 0; i < total; i++)
+        out[i] = -1;
+
     file = res_name(file);
+
     FILE *f = fopen(file, "rb");
-    if (!f) { fprintf(stderr, "note: no picture at %s\n", file); return 0; }
-    long at = 0;
-    int32_t n;
-    while (at < ART_W * ART_H && fread(&n, 4, 1, f) == 1) {
-        if (n < 0) { at += -(long)n; continue; }
-        for (int k = 0; k < n; k++) {
-            int ch = fgetc(f);
-            if (ch == EOF) break;
-            if (at < ART_W * ART_H) out[at] = (int16_t)ch;
-            at++;
-        }
+
+    if (!f) {
+        fprintf(stderr,
+            "note: no picture at %s\n", file);
+        return 0;
     }
+
+    long at = 0;
+    int valid = 1;
+
+    uint8_t raw[4];
+
+    while (at < total) {
+        if (fread(raw, 1, 4, f) != 4) {
+            valid = 0;
+            break;
+        }
+
+        uint32_t bits =
+              (uint32_t)raw[0]
+            | ((uint32_t)raw[1] << 8)
+            | ((uint32_t)raw[2] << 16)
+            | ((uint32_t)raw[3] << 24);
+
+        int32_t n;
+        memcpy(&n, &bits, sizeof n);
+
+
+        if (n < 0) {
+            int64_t skip = -(int64_t)n;
+
+            if (skip > total - at) {
+                valid = 0;
+                break;
+            }
+
+            at += (long)skip;
+            continue;
+        }
+
+        if ((long)n > total - at) {
+            valid = 0;
+            break;
+        }
+
+        for (int32_t k = 0; k < n; k++) {
+            int ch = fgetc(f);
+
+            if (ch == EOF) {
+                valid = 0;
+                break;
+            }
+
+            out[at++] = (int16_t)ch;
+        }
+
+        if (!valid)
+            break;
+    }
+
     fclose(f);
-    return 1;
+
+
+    return valid && at == total;
 }
+
 
 static int g_pkc_loads;                 /* goes up whenever the pictures are read again: what pkc_draw remembers is stale */
 
@@ -6118,6 +8306,8 @@ static const char *g_spr_file = "build/dec/GAME/GAMEL.SPR";
 
 static void hud_load(void)
 {
+    /* PS3_TEST14_HUD_ENDIAN */
+    ((void)0);
     g_pkc_loads++;
     g_nfont = g_nspr = 0;
     FILE *f = fopen(res_name(g_fnt_file), "rb");
@@ -6128,6 +8318,23 @@ static void hud_load(void)
             for (int i = 0; i < n; i++) {
                 int32_t h[3];
                 if (fread(h, 4, 3, f) != 3) { n = 0; break; }
+#ifdef OPENSCREAMER_PS3
+                for (int j = 0; j < 3; j++)
+                    h[j] = (int32_t)__builtin_bswap32((uint32_t)h[j]);
+
+                char msg[128];
+                snprintf(msg, sizeof msg,
+                    "141 FONT %d rows=%d first=%d count=%d",
+                    i, (int)h[0], (int)h[1], (int)h[2]);
+                ((void)0);
+
+                if (h[0] <= 0 || h[0] > 1024 ||
+                    h[2] <= 0 || h[2] > 65536) {
+                    ((void)0);
+                    n = 0;
+                    break;
+                }
+#endif
                 /* SCREAMER 2: a fourth number (19 for a font 18 rows high: unread) and the
                    picture's name, 16 letters, after the three */
                 if (os_game() == 2) { char more[20]; if (fread(more, 1, 20, f) != 20) { n = 0; break; } }
@@ -6137,12 +8344,29 @@ static void hud_load(void)
                 hud_font *ft = &g_font[i];
                 ft->glyph = malloc(sizeof *ft->glyph * (size_t)ft->count);
                 if (fread(ft->glyph, 8, (size_t)ft->count, f) != (size_t)ft->count) { n = 0; break; }
+                #ifdef OPENSCREAMER_PS3
+                for (int k = 0; k < ft->count; k++) {
+                    ft->glyph[k][0] = __builtin_bswap32(
+                        (uint32_t)ft->glyph[k][0]);
+                    ft->glyph[k][1] = __builtin_bswap32(
+                        (uint32_t)ft->glyph[k][1]);
+                }
+#endif
                 ft->widest = 1;                         /* as 0x250d0 starts it */
                 for (int k = 0; k < ft->count; k++)
                     if (ft->glyph[k][0] > ft->widest) ft->widest = ft->glyph[k][0];
             }
             int32_t size = 0;
-            if (n && fread(&size, 4, 1, f) == 1 && size > 0) {
+            if (n && fread(&size, 4, 1, f) == 1) {
+#ifdef OPENSCREAMER_PS3
+                size = (int32_t)__builtin_bswap32((uint32_t)size);
+                char msg[100];
+                snprintf(msg, sizeof msg,
+                    "142 FONT PIXELS SIZE=%d", (int)size);
+                ((void)0);
+#endif
+            }
+            if (n && size > 0) {
                 g_font_px = malloc((size_t)size);
                 if (fread(g_font_px, 1, (size_t)size, f) == (size_t)size) g_nfont = n;
             }
@@ -6152,11 +8376,39 @@ static void hud_load(void)
     f = fopen(res_name(g_spr_file), "rb");
     if (f) {
         int32_t h[2];
-        if (fread(h, 4, 2, f) == 2 && h[0] > 0 && h[0] < 1024 && h[1] > 0) {
+        size_t got = fread(h, 4, 2, f);
+#ifdef OPENSCREAMER_PS3
+        if (got == 2) {
+            h[0] = (int32_t)__builtin_bswap32((uint32_t)h[0]);
+            h[1] = (int32_t)__builtin_bswap32((uint32_t)h[1]);
+
+            char msg[100];
+            snprintf(msg, sizeof msg,
+                "143 SPRITES count=%d bytes=%d",
+                (int)h[0], (int)h[1]);
+            ((void)0);
+        }
+#endif
+        if (got == 2 && h[0] > 0 && h[0] < 1024 && h[1] > 0) {
             g_spr = malloc(sizeof *g_spr * (size_t)h[0]);
             g_spr_px = malloc((size_t)h[1]);
             if (fread(g_spr, 20, (size_t)h[0], f) == (size_t)h[0] &&
-                fread(g_spr_px, 1, (size_t)h[1], f) == (size_t)h[1]) g_nspr = h[0];
+                fread(g_spr_px, 1, (size_t)h[1], f) == (size_t)h[1]) {
+#ifdef OPENSCREAMER_PS3
+                for (int k = 0; k < h[0]; k++) {
+                    unsigned char *rec =
+                        (unsigned char *)&g_spr[k];
+
+                    for (int j = 0; j < 5; j++) {
+                        uint32_t v;
+                        memcpy(&v, rec + j * 4, 4);
+                        v = __builtin_bswap32(v);
+                        memcpy(rec + j * 4, &v, 4);
+                    }
+                }
+#endif
+                g_nspr = h[0];
+            }
         }
         fclose(f);
     }
@@ -6172,6 +8424,14 @@ static void hud_load(void)
         g_have_impres = pkc_load("build/dec/GAME/IMPRES_L.PKC", g_impres);
     } else g_have_implet = g_have_cdfront = g_have_impres = 0;
     if (!g_nfont || !g_nspr) fprintf(stderr, "note: no HUD font / sprites in build/dec/GAME\n");
+
+    {
+        char msg[100];
+        snprintf(msg, sizeof msg,
+            "144 HUD COMPLETE fonts=%d sprites=%d",
+            g_nfont, g_nspr);
+        ((void)0);
+    }
 }
 
 static void hud_put(int x, int y, int idx)
@@ -6180,6 +8440,9 @@ static void hud_put(int x, int y, int idx)
     y += g_oy;
     if (x < g_clip[0] || x >= g_clip[1] || y < g_clip[2] || y >= g_clip[3]) return;
     fb[y * FB_W + x] = (uint8_t)idx;
+#ifdef OPENSCREAMER_PS3
+    if (ps113_overlay) ps113_overlay[y * FB_W + x] = 1;
+#endif
 }
 
 /* 0x24fc0 with draw = 1, 0x25448 with draw = 0.  Positions and the width
@@ -6260,7 +8523,12 @@ static void hud_sprite_px(int x, int y, int n)
         const int odd = g_yd == 2 && (yy & 1) && r > 0;        /* (as in hud_text) */
         for (int c = c0; c < c1; c++) {
             const uint8_t v = from[c];
-            if (v && !(odd && above[c])) to[c] = v;
+            if (v && !(odd && above[c])) {
+                to[c] = v;
+#ifdef OPENSCREAMER_PS3
+                if (ps113_overlay) ps113_overlay[sy * FB_W + x0 + c] = 1;
+#endif
+            }
         }
     }
 }
@@ -6622,6 +8890,10 @@ static void s2_race_again(void)
     char dir[64], num[16];
     snprintf(dir, sizeof dir, "build/dec/MAP%d", g_s2_track);
     snprintf(num, sizeof num, "%d", g_s2_track);
+
+#ifdef OPENSCREAMER_PS3
+    rsxkit_finish();
+#endif
     os_go(3, dir, num);
 }
 
@@ -6915,11 +9187,41 @@ static int s2_pause_key(SDL_Keycode k)
     return 0;
 }
 
+#ifdef OPENSCREAMER_PS3
+static void ps107_hud_combat(void)
+{
+    const int saved_oy = g_oy;
+    const int middle = FB_H / 2;
+    for (int i = 0; i < 2; ++i) {
+        char buf[64], tm[32];
+        s2_hud_state h;
+        s2_combat_hud(i, &h);
+        g_oy = i * middle;
+        snprintf(buf, sizeof buf, "P%d  LAP %d/%d", i+1, h.lap, h.laps);
+        s2_text(6, 3, buf, 3, 1, 1);
+        snprintf(buf, sizeof buf, "POS %d", h.position);
+        s2_text(250, 3, buf, 3, 1, 1);
+        s2_clock(tm, sizeof tm, h.total);
+        s2_text(6, 18, tm, 3, 1, 1);
+        const int mph = (g_s2_gt[28][0] | 0x20) == 'm';
+        snprintf(buf, sizeof buf, "%d %s  G%d", (int)(h.speed * 1.513f / (mph ? 1.6f : 1.0f)), mph ? "MPH" : "KMH", h.gear);
+        s2_text(205, 79, buf, 3, 1, 1);
+        if (h.finished) s2_text_centred(45, "FINISHED", 3, 1, 1);
+        else if (h.wrong_way) s2_text_centred(45, "WRONG WAY", 3, 1, 1);
+    }
+    g_oy = saved_oy;
+    memset(fb + (middle-1)*FB_W, pal_near(0), (size_t)FB_W*2u);
+}
+#endif
+
 static void s2_hud_draw(float dt)
 {
     s2_hud_state h;
     char buf[64];
     if (!g_nfont || !g_nspr) return;
+#ifdef OPENSCREAMER_PS3
+    if (ps107_combat_active()) { ps107_hud_combat(); return; }
+#endif
     s2_hud(&h);
     if (getenv("OS_S2ENDTEST")) { h.finished = 1; g_s2_end_t = (float)atof(getenv("OS_S2ENDTEST")); }   /* a test: the end's screen, so many seconds in */
     /*
@@ -9132,8 +11434,12 @@ static void tiny_number(int value, int line)
                     for (int yy = -1 + pass; yy < k + 1 - pass; yy++)
                         for (int xx = -1 + pass; xx < k + 1 - pass; xx++) {
                             int x = x0 + (c * 4 + q) * k + xx, y = y0 + r * k + yy;
-                            if (x >= 0 && y >= 0 && x < FB_W && y < FB_H)
+                            if (x >= 0 && y >= 0 && x < FB_W && y < FB_H) {
                                 fb[y * FB_W + x] = pass ? pal_near(0xffff00) : pal_near(0);
+#ifdef OPENSCREAMER_PS3
+                                if (ps113_overlay) ps113_overlay[y * FB_W + x] = 1;
+#endif
+                            }
                         }
                 }
 }
@@ -9429,7 +11735,7 @@ static int menu_run(int *track, int *car)
                 memcpy(frozen, fb, 0);
                 fade = keep;
                 SDL_RenderClear(ren);
-                SDL_RenderCopy(ren, tex, NULL, NULL);
+                OS_RENDER_COPY(ren, tex);
                 SDL_RenderPresent(ren); res_started();
                 SDL_Event ev;
                 while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) { result = 0; fade = 0.0f; }
@@ -9474,7 +11780,7 @@ static int menu_run(int *track, int *car)
             if (shotfile[0]) { write_ppm(shotfile); result = 0; break; }
             MENU_SHOW();
             SDL_RenderClear(ren);
-            SDL_RenderCopy(ren, tex, NULL, NULL);
+            OS_RENDER_COPY(ren, tex);
             SDL_RenderPresent(ren); res_started();
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
@@ -9533,7 +11839,7 @@ static int menu_run(int *track, int *car)
             if (shotfile[0]) { write_ppm(shotfile); result = 0; break; }
             MENU_SHOW();
             SDL_RenderClear(ren);
-            SDL_RenderCopy(ren, tex, NULL, NULL);
+            OS_RENDER_COPY(ren, tex);
             SDL_RenderPresent(ren); res_started();
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
@@ -9591,7 +11897,7 @@ static int menu_run(int *track, int *car)
             if (shotfile[0]) { write_ppm(shotfile); result = 0; break; }
             MENU_SHOW();
             SDL_RenderClear(ren);
-            SDL_RenderCopy(ren, tex, NULL, NULL);
+            OS_RENDER_COPY(ren, tex);
             SDL_RenderPresent(ren); res_started();
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
@@ -9691,7 +11997,7 @@ static int menu_run(int *track, int *car)
         if (shotfile[0]) { write_ppm(shotfile); result = 0; break; }
         MENU_SHOW();
         SDL_RenderClear(ren);
-        SDL_RenderCopy(ren, tex, NULL, NULL);
+        OS_RENDER_COPY(ren, tex);
         SDL_RenderPresent(ren); res_started();
         turn += 0.012f;
         SDL_Event ev;
@@ -10046,8 +12352,12 @@ static int session(int argc, char **argv);
  */
 int main(int argc, char **argv)
 {
+    ((void)0);
+    ((void)0);
     os_init(argc, argv);
+    ((void)0);
     os_state_save();
+    ((void)0);
     static jmp_buf back;                     /* (static: it is put back with everything else, and set again below) */
     for (;;) {
         g_next_part = &back;
@@ -10055,7 +12365,9 @@ int main(int argc, char **argv)
             int ac = os_argc();
             char **av = os_argv();
             os_next_done();
+            ((void)0);
             int r = session(ac, av);
+            ((void)0);
 #ifdef MISTER_HYBRID
             if (!os_has_next()) return r ? r : mister_exit_code();
 #else
@@ -10065,8 +12377,20 @@ int main(int argc, char **argv)
 #ifdef MISTER_HYBRID
         mister_show_wait();
 #endif
+        ((void)0);
         snd_close();
+        ((void)0);
+
+
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST66_TRANSITION */
+        if (os_slot(0)) {
+            rsxkit_finish();
+        }
+#endif
         os_state_restore();
+
+        ((void)0);
     }
 }
 
@@ -10118,7 +12442,7 @@ static int loading_show(int track)
         fps_draw();
         show_picture(tex);
         SDL_RenderClear(ren);
-        SDL_RenderCopy(ren, tex, NULL, NULL);
+        OS_RENDER_COPY(ren, tex);
         SDL_RenderPresent(ren);
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) return 0;
@@ -10211,7 +12535,7 @@ static void s2_menu_show(SDL_Renderer *ren, SDL_Texture *tex)
     fps_draw();
     show_picture(tex);
     SDL_RenderClear(ren);
-    SDL_RenderCopy(ren, tex, NULL, NULL);
+    OS_RENDER_COPY(ren, tex);
     SDL_RenderPresent(ren);
 }
 
@@ -10228,6 +12552,122 @@ static uint8_t  g_s2m_base[768];               /* the game's palette as g_pal ha
 static SDL_Renderer *g_s2m_ren;
 static int g_s2m_closed;
 static uint8_t g_s2m_key[128];                 /* the keys down, by the PC's scancode (0x4cc25's table) */
+#ifdef OPENSCREAMER_PS3
+static int ps106_split_player = -1;
+void s2m_split_view(int player) { ps106_split_player = player; }
+void s2m_split_input(int on)
+{
+    ps106_split_player = -1;
+    ps106_view_top = 0;
+    memset(g_s2m_key, 0, sizeof g_s2m_key);
+    controls_split_menu(on);
+}
+/* 98 logical rows per player, separated by the 4-row background divider. */
+static void ps106_view_rows(int *top, int *bottom)
+{
+    *top = ps106_split_player == 1 ? 102 * SY : 0;
+    *bottom = ps106_split_player < 0 ? FB_H : *top + 98 * SY;
+    if (*top > FB_H) *top = FB_H;
+    if (*bottom > FB_H) *bottom = FB_H;
+}
+#endif
+#ifdef OPENSCREAMER_PS3
+/* PS3_TEST112_MENU_CACHE: the options room is redrawn before its 2D
+   overlays. Reuse ONLY an identical, complete indexed 3D picture. */
+static struct {
+    int enabled, valid, n, w, h, scale, yd;
+    int nmat, env, anim, ground, cull, smg, smg_rows;
+    float focal_x, focal_y, drawdist, far_z, fog;
+    s2m_cam camera;
+    s2m_item items[200];
+    uint32_t palette[256];
+    uint8_t picture[FB_MAXW * FB_MAXH];
+    int profile, cpu_only;
+    unsigned frames, hits, draws, reports, gpu_frames, attempts;
+    Uint64 began, draw_ticks, present_ticks;
+} ps112_menu;
+
+void s2m_cache_main_room(int enabled)
+{
+    ps112_menu.enabled = enabled;
+    ps112_menu.valid = 0;
+    ps112_menu.profile = 0;
+    ps113_overlay = NULL;
+    ps112_menu.cpu_only = 0;
+}
+
+static uint8_t ps112_room_pass[SCENE_MAX_OBJ];
+
+static void ps112_invalidate(void)
+{
+    ps112_menu.valid = 0;
+    memset(ps112_room_pass, 0, sizeof ps112_room_pass);
+}
+
+/* The second room pass only draws type 224. Do not transform solid-only
+   pieces again. Keep this cache separate from the track's object cache. */
+static int ps112_room_has_glass(const mesh *m, int object)
+{
+    if (object < 0 || object >= SCENE_MAX_OBJ) return 1;
+    if (!ps112_room_pass[object]) {
+        unsigned char has = 1;
+        for (int i = 0; i < m->nface; i++) {
+            const int mi = m->material[i] / 16;
+            if (m->ncorner[i] >= 3 && mi >= 0 && mi < g_nmat &&
+                g_mat[mi].page && g_mat[mi].type == 224) {
+                has = 2; break;
+            }
+        }
+        ps112_room_pass[object] = has;
+    }
+    return ps112_room_pass[object] == 2;
+}
+
+static int ps112_match(const s2m_item *it, int n, const s2m_cam *cm)
+{
+    return ps112_menu.valid && n == ps112_menu.n &&
+        FB_W == ps112_menu.w && FB_H == ps112_menu.h &&
+        g_s == ps112_menu.scale && g_yd == ps112_menu.yd &&
+        g_nmat == ps112_menu.nmat && g_env_mat == ps112_menu.env &&
+        g_anim_clock == ps112_menu.anim && g_ground_colour == ps112_menu.ground &&
+        g_cull == ps112_menu.cull && g_have_smg == ps112_menu.smg &&
+        g_smg_rows == ps112_menu.smg_rows &&
+        g_focal_x == ps112_menu.focal_x && g_focal_y == ps112_menu.focal_y &&
+        g_drawdist == ps112_menu.drawdist && g_far_z == ps112_menu.far_z &&
+        g_fog == ps112_menu.fog &&
+        !memcmp(g_pal, ps112_menu.palette, sizeof g_pal) &&
+        !memcmp(cm, &ps112_menu.camera, sizeof *cm) &&
+        !memcmp(it, ps112_menu.items, (size_t)n * sizeof *it);
+}
+
+static void ps112_remember(const s2m_item *it, int n, const s2m_cam *cm)
+{
+    ps112_menu.n = n; ps112_menu.w = FB_W; ps112_menu.h = FB_H;
+    ps112_menu.scale = g_s; ps112_menu.yd = g_yd;
+    ps112_menu.nmat = g_nmat; ps112_menu.env = g_env_mat;
+    ps112_menu.anim = g_anim_clock; ps112_menu.ground = g_ground_colour;
+    ps112_menu.cull = g_cull; ps112_menu.smg = g_have_smg;
+    ps112_menu.smg_rows = g_smg_rows;
+    ps112_menu.focal_x = g_focal_x; ps112_menu.focal_y = g_focal_y;
+    ps112_menu.drawdist = g_drawdist; ps112_menu.far_z = g_far_z;
+    ps112_menu.fog = g_fog;
+    ps112_menu.camera = *cm;
+    memcpy(ps112_menu.palette, g_pal, sizeof g_pal);
+    memcpy(ps112_menu.items, it, (size_t)n * sizeof *it);
+    memcpy(ps112_menu.picture, fb, FB_BYTES);
+    ps112_menu.valid = 1;
+}
+
+static void ps112_profile_draw(Uint64 began, int hit)
+{
+    (void)began; (void)hit;
+}
+
+static void ps112_profile_present(Uint64 began)
+{
+    (void)began;
+}
+#endif
 static uint32_t g_s2m_ticks;
 static float g_s2m_hundredths;                 /* (0x4ce0a: the clock the blinking goes by) */
 
@@ -10236,6 +12676,9 @@ static uint32_t s2m_rgb(const uint8_t *six) { return 0xFF000000u | (uint32_t)((s
 void s2m_base(const uint8_t *six)              /* the game's palette, 0x1338cc (768 of 0..63) */
 {
     if (!memcmp(six, g_s2m_base, 768)) return;
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+#endif
     memcpy(g_s2m_base, six, 768);
     for (int i = 0; i < 256; i++) g_pal[i] = s2m_rgb(six + 3 * i);
     g_s2_dark_ok = 0;                          /* (the darkening table is the palette's) */
@@ -10243,7 +12686,19 @@ void s2m_base(const uint8_t *six)              /* the game's palette, 0x1338cc (
 void s2m_palette(const uint8_t *six)           /* 0x51664: the palette shown */
 {
     for (int i = 0; i < 256; i++) g_s2m_hw[i] = s2m_rgb(six + 3 * i);
+#ifdef OPENSCREAMER_PS3
+    ps113_menu_fade = 1.0f;
+    ps113_menu_fade_color = 0;
+#endif
 }
+#ifdef OPENSCREAMER_PS3
+void s2m_rsx_fade(float k, int r, int g, int b)
+{
+    ps113_menu_fade = k;
+    ps113_menu_fade_color = ((uint32_t)(r & 255) << 16) |
+        ((uint32_t)(g & 255) << 8) | (uint32_t)(b & 255);
+}
+#endif
 /* HIGH RESOLUTION (STARTH, docs/NOTES2.md S2-9): the menu at 640 x 400 with the H set; the game's
    routines then give every place in the screen's own pixels, and these draw them as given.  A WIDE
    picture (640 x 200 / 240, the MiSTer's: g_yd = 2) is the same game, the H set and STARTH's places,
@@ -10267,6 +12722,21 @@ void s2m_fonts(void)                           /* 0x50dd3 / 0x50a9c: the menu's 
 void s2m_picture(int x, int y, int w, int h, const uint8_t *px)    /* 0x51b02 */
 {
     const int sw = s2_screen_hi() ? ART_W : 320, sh = s2_screen_hi() ? ART_H : 200;
+#ifdef OPENSCREAMER_PS3
+    if (w <= 0 || h <= 0 || g_yd <= 0) return;
+    int64_t x0 = x < 0 ? 0 : x, x1 = (int64_t)x + w;
+    int64_t y0 = y < 0 ? 0 : y, y1 = (int64_t)y + h;
+    if (x1 > sw) x1 = sw;
+    if (y1 > sh) y1 = sh;
+    if (x1 <= x0 || y1 <= y0) return;
+    y0 += (g_yd - y0 % g_yd) % g_yd;
+    for (int yy = (int)y0; yy < y1; yy += g_yd) {
+        const size_t at = (size_t)(yy / g_yd) * FB_W + x0;
+        memcpy(fb + at, px + (size_t)((int64_t)yy - y) * w + (x0 - x),
+            (size_t)(x1 - x0));
+        if (ps113_overlay) memset(ps113_overlay + at, 1, (size_t)(x1 - x0));
+    }
+#else
     for (int r = 0; r < h; r++) {
         const int yy = y + r;
         if (yy < 0 || yy >= sh || (yy % g_yd)) continue;          /* (a wide picture: the even rows) */
@@ -10276,6 +12746,7 @@ void s2m_picture(int x, int y, int w, int h, const uint8_t *px)    /* 0x51b02 */
             fb[yy / g_yd * FB_W + xx] = px[r * w + c];
         }
     }
+#endif
 }
 /* the menu's two clip boxes (0x50d6c sprites, 0x50fb9 text; the game keeps them in its screen's
    record and the drawers copy them in): x0 <= x < x1, y0 <= y < y1, in the 320 x 200 screen */
@@ -10303,6 +12774,15 @@ static void s2m_clip_on(int text)
    palette now set -- routine 208's texels 32..47, the rooms' shadows, darken to black */
 void s2m_blend(const int smoke[3], const int dust[3])
 {
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+    ps56_state *st = os_slot(0);
+    if (st) {
+        st->probe_tex_count = 0;
+        st->probe_smg_ready = 0;
+        memset(st->probe_hint, 0, sizeof st->probe_hint);
+    }
+#endif
     s2_blend_make(smoke, dust); g_have_smg = 1;
     if (getenv("OS_S2MLOG")) printf("menu: see-through table made (asmoke %d %d %d): colour 20 in the shadow's rows 32..47 -> %d .. %d\n", smoke[0], smoke[1], smoke[2], g_smg[32 * 256 + 20], g_smg[47 * 256 + 20]);
 }
@@ -10315,20 +12795,57 @@ int s2m_text(int x, int y, const char *str, int font, int colour, int space)
     return w;
 }
 int s2m_text_wide(const char *str, int font, int space) { g_hud_native = s2_screen_hi(); const int w = s2_text_wide(str, font, space); g_hud_native = 0; return w; }
+/* PS3_TEST97_MENU_FONT_METRICS: use the same decoded FNT data as hud_text.
+   The H set already has twice the number of rows; do not scale it twice. */
+int s2m_font_height(int font)
+{
+    if (font >= 0 && font < g_nfont && g_font[font].rows > 0)
+        return g_font[font].rows;
+    return s2_screen_hi() ? 20 : 10;
+}
 void s2m_sprite(int x, int y, int n) { s2m_clip_on(0); if (s2_screen_hi()) hud_sprite_px(x, y, n); else hud_sprite_draw(x, y, n); s2m_clip_off(); }
 void s2m_dark(int x, int y, int w, int h)      /* 0x51698, on the colours' numbers */
 {
     s2_dark_make();
     x &= ~3; w &= ~3;
     const int sw = s2_screen_hi() ? ART_W : 320, sh = s2_screen_hi() ? ART_H : 200;
+#ifdef OPENSCREAMER_PS3
+    if (w <= 0 || h <= 0 || g_yd <= 0) return;
+    int64_t x0 = x < 0 ? 0 : x, x1 = (int64_t)x + w;
+    int64_t y0 = y < 0 ? 0 : y, y1 = (int64_t)y + h;
+    if (x1 > sw) x1 = sw;
+    if (y1 > sh) y1 = sh;
+    if (x1 <= x0 || y1 <= y0) return;
+    y0 += (g_yd - y0 % g_yd) % g_yd;
+    const uint8_t *table = g_s2_dark[0];
+    for (int yy = (int)y0; yy < y1; yy += g_yd) {
+        uint8_t *row = fb + (size_t)(yy / g_yd) * FB_W;
+        for (int xx = (int)x0; xx < x1; xx++) row[xx] = table[row[xx]];
+        if (ps113_overlay)
+            memset(ps113_overlay + (size_t)(yy / g_yd) * FB_W + x0,
+                2, (size_t)(x1 - x0));
+    }
+#else
     for (int yy = y; yy < y + h && yy < sh; yy++)
         for (int xx = x; xx < x + w && xx < sw; xx++) {
             if (yy < 0 || xx < 0 || (yy % g_yd)) continue;
             const int i = yy / g_yd * FB_W + xx;
             fb[i] = g_s2_dark[0][fb[i]];
         }
+#endif
 }
-void s2m_clear(uint8_t idx) { memset(fb, idx, FB_BYTES); }
+void s2m_clear(uint8_t idx)
+{
+#ifdef OPENSCREAMER_PS3
+    if (ps106_split_player >= 0) {
+        int top, bottom;
+        ps106_view_rows(&top, &bottom);
+        memset(fb + top * FB_W, idx, (size_t)(bottom - top) * FB_W);
+        return;
+    }
+#endif
+    memset(fb, idx, FB_BYTES);
+}
 
 /* the engine's objects in its draw list (0x753a0), as s2_menu_hooks.h finds them, drawn by the
    port's renderer over what is on the screen.  Meshes by container and name, loaded once;
@@ -10343,6 +12860,9 @@ static int g_s2m_nmlb;
 static char g_s2m_env[32];          /* "CONTAINER/NAME" of the reflections' map (0xae4e8), "" none */
 void s2m_materials(const char *cont, const char *name, int flags)   /* 0x4feb4 */
 {
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+#endif
     char file[160], lib[32];
     snprintf(lib, sizeof lib, "%s/%s", cont, name);
     if (flags & 4) snprintf(g_s2m_env, sizeof g_s2m_env, "%s", lib);
@@ -10351,17 +12871,36 @@ void s2m_materials(const char *cont, const char *name, int flags)   /* 0x4feb4 *
     if (g_s2m_nmlb >= 48) return;
     snprintf(file, sizeof file, "build/dec/%s/%s.MLB", cont, name);
     const int base = mlb_add(file);
+
+#ifdef OPENSCREAMER_PS3
+    {
+        char msg[256];
+        snprintf(msg, sizeof msg,
+            "191 MATERIAL %s BASE=%d TOTAL=%d",
+            file, base, g_nmat);
+        ((void)0);
+    }
+#endif
+
     snprintf(g_s2m_mlb[g_s2m_nmlb].lib, sizeof g_s2m_mlb[0].lib, "%s", lib);
     g_s2m_mlb[g_s2m_nmlb++].base = base;
     if (flags & 4) g_env_mat = base;
 }
 void s2m_materials_go(const char *cont, const char *name)
 {
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+#endif
     char lib[32];
     snprintf(lib, sizeof lib, "%s/%s", cont, name);
     if (!strcmp(lib, g_s2m_env)) { g_s2m_env[0] = 0; g_env_mat = -1; }
 }
-void s2m_materials_all_go(void) { g_s2m_env[0] = 0; g_env_mat = -1; }
+void s2m_materials_all_go(void) {
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+#endif
+    g_s2m_env[0] = 0; g_env_mat = -1;
+}
 static const mesh *s2m_mesh(const char *cont, const char *name, const char *lib)
 {
     char key[64], file[160];
@@ -10373,6 +12912,19 @@ static const mesh *s2m_mesh(const char *cont, const char *name, const char *lib)
     snprintf(file, sizeof file, "build/dec/%s/%s.3DX", cont, name);
     for (char *c = file + 10; *c; c++) *c = (char)toupper((unsigned char)*c);
     g_s2m_mesh[k].ok = mesh_load(&g_s2m_mesh[k].m, file) == 0;
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST17_MODELS */
+    {
+        char msg[256];
+        snprintf(msg, sizeof msg,
+            "190 MESH %s OK=%d FACES=%d",
+            file,
+            g_s2m_mesh[k].ok,
+            g_s2m_mesh[k].m.nface);
+        ((void)0);
+    }
+#endif
     if (!g_s2m_mesh[k].ok) { fprintf(stderr, "menu: no %s\n", file); return NULL; }
     for (int i = 0; i < g_s2m_nmlb; i++) if (!strcmp(g_s2m_mlb[i].lib, lib) && g_s2m_mlb[i].base >= 0) { mesh_rebase(&g_s2m_mesh[k].m, g_s2m_mlb[i].base); break; }
     return &g_s2m_mesh[k].m;
@@ -10394,6 +12946,17 @@ static sky   g_s2m_sky;
 static int   g_s2m_have_scene, g_s2m_have_sky;
 void s2m_scene_load(const char *cont, const char *name)
 {
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+    /* Pages are identified by their source address. The same addresses
+       can belong to a different room after a load. */
+    ps56_state *st = os_slot(0);
+    if (st) {
+        st->probe_tex_count = 0;
+        st->probe_smg_ready = 0;
+        memset(st->probe_hint, 0, sizeof st->probe_hint);
+    }
+#endif
     char dir[64], file[160];
     const int n = atoi(name + 3) > 0 ? atoi(name + 3) : 1;
     snprintf(dir, sizeof dir, "build/dec/%s", cont);
@@ -10415,15 +12978,79 @@ void s2m_scene_load(const char *cont, const char *name)
         printf("\n");
     }
     g_s2m_have_scene = scene_load(&g_s2m_scene, dir, n) > 0;
+
+#ifdef OPENSCREAMER_PS3
+    {
+        char msg[256];
+        int valid = 0;
+        int faces = 0;
+
+        for (int i = 0; i < g_s2m_scene.count; i++) {
+            if (g_s2m_scene.obj[i].m) {
+                valid++;
+                faces += g_s2m_scene.obj[i].m->nface;
+            }
+        }
+
+        snprintf(msg, sizeof msg,
+            "192 ROOM %s/%s OK=%d OBJECTS=%d VALID=%d FACES=%d MAT=%d",
+            cont, name,
+            g_s2m_have_scene,
+            g_s2m_scene.count,
+            valid, faces, g_nmat);
+        ((void)0);
+    }
+#endif
     snprintf(file, sizeof file, "%s/MAP%d.BCK", dir, n);
     if (g_s2m_have_sky) { free(g_s2m_sky.pix); g_s2m_sky.pix = NULL; }
     g_s2m_have_sky = sky_load(&g_s2m_sky, file) == 0;
     if (getenv("OS_S2MLOG")) printf("menu: room %s/%s: %d objects, backdrop %s\n", cont, name, g_s2m_have_scene ? g_s2m_scene.count : 0, g_s2m_have_sky ? "yes" : "no");
 }
-void s2m_scene_free(void) { g_s2m_have_scene = 0; }
+void s2m_scene_free(void) {
+#ifdef OPENSCREAMER_PS3
+    ps112_invalidate();
+#endif
+    g_s2m_have_scene = 0;
+}
 
 void s2m_draw(const s2m_item *it, int n, const s2m_cam *cm, int room)
 {
+#ifdef OPENSCREAMER_PS3
+    const Uint64 ps112_began = ps112_menu.profile ? SDL_GetPerformanceCounter() : 0;
+    const int ps112_can_cache = ps112_menu.enabled && room &&
+        g_s2m_have_scene && g_s2m_have_sky && ps106_split_player < 0 &&
+        ps106_view_top == 0 && !ps107_race_split &&
+        FB_W > 0 && FB_W <= FB_MAXW && FB_H > 0 && FB_H <= FB_MAXH &&
+        FB_H == 200 * SY && n >= 0 && n <= 200 &&
+        !getenv("OS_S2MCAM") && !getenv("OS_S2MTRANS") && !getenv("OS_SKYMARK");
+    ps113_overlay = NULL;
+    /* This page makes exactly one 3D draw followed by text/sprites and
+       the bottom band. Other menu pages may interleave 2D and 3D. */
+    const int ps113_candidate = ps112_can_cache && !ps112_menu.cpu_only &&
+        !g_s2m_band && FB_W == FB_MAXW && FB_H == FB_MAXH &&
+        !getenv("OS_S2MSHOT");
+    if (ps113_candidate) {
+        ++ps112_menu.attempts;
+        ps86_begin((float)FB_W, (float)FB_H, 0);
+        ps56_state *st = os_slot(0);
+        if (st && st->probe_capture) st->probe_menu = 1;
+        else {
+            ps112_menu.cpu_only = 1;
+            /* An allocation failure in the room need not prevent a
+               subsequent race from trying its own allocation. */
+            if (st && st->probe_failed && !st->probe_vb &&
+                !st->probe_target && !st->probe_depth && !rsxkit_lost()) {
+                st->probe_attempted = st->probe_failed = 0;
+            }
+        }
+    }
+    if (!ps89_gpu_only() && ps112_can_cache && ps112_match(it, n, cm)) {
+        memcpy(fb, ps112_menu.picture, FB_BYTES);
+        ps112_profile_draw(ps112_began, 1);
+        return;
+    }
+    ps112_menu.valid = 0;
+#endif
     static scene_object obj[S2M_MESHES];
     static float mat[S2M_MESHES][9];
     camera cam;
@@ -10459,14 +13086,76 @@ void s2m_draw(const s2m_item *it, int n, const s2m_cam *cm, int room)
         m++;
     }
     /* drawn over the picture as it is: the depth cleared, the colours kept */
+#ifdef OPENSCREAMER_PS3
+    {
+        static int last_n = -1;
+        static int last_m = -1;
+        static int last_room = -1;
+        static int last_scene = -1;
+
+        if (n != last_n || m != last_m ||
+            room != last_room ||
+            g_s2m_have_scene != last_scene) {
+
+            char msg[256];
+
+            snprintf(msg, sizeof msg,
+                "193 DRAW REQUESTED=%d LOADED=%d ROOM=%d SCENE=%d",
+                n, m, room, g_s2m_have_scene);
+            ((void)0);
+
+            snprintf(msg, sizeof msg,
+                "194 CAMERA XYZ=%d,%d,%d ANGLES=%d,%d,%d",
+                (int)cm->x, (int)cm->y, (int)cm->z,
+                (int)cm->a[0], (int)cm->a[1],
+                (int)cm->a[2]);
+            ((void)0);
+
+            for (int i = 0; i < m && i < 8; i++) {
+                snprintf(msg, sizeof msg,
+                    "195 OBJECT %d XYZ=%d,%d,%d FACES=%d",
+                    i,
+                    (int)obj[i].x,
+                    (int)obj[i].y,
+                    (int)obj[i].z,
+                    obj[i].m->nface);
+                ((void)0);
+            }
+
+            last_n = n;
+            last_m = m;
+            last_room = room;
+            last_scene = g_s2m_have_scene;
+        }
+    }
+#endif
+
     const float keep_cy = g_cy; const int keep_vh = g_vh;
     g_vh = 200 * SY; g_cy = 0.5f * (float)g_vh;     /* (the eye line in the middle; 400 rows in the H set, half of them in a wide picture) */
+#ifdef OPENSCREAMER_PS3
+    const int keep_top = ps106_view_top;
+    if (ps106_split_player >= 0) {
+        ps106_view_rows(&ps106_view_top, &g_vh);
+        g_cy = (float)(ps106_view_top + g_vh) * 0.5f;
+    }
+    const size_t first = (size_t)FB_W * ps106_view_top;
+    const size_t count = (size_t)FB_W * (g_vh - ps106_view_top);
+    memset(zb + first, 0, count * sizeof *zb);
+    memset(idb + first, 0xff, count * sizeof *idb);
+#else
     for (int i = 0; i < FB_W * FB_H; i++) { zb[i] = 0.0f; idb[i] = -1; }
+#endif
     g_lanes = 4; g_tie_rule = 1;
     /* with the room (0x753e8): its backdrop, then it, then the objects */
     const scene *keep_scene = g_scene;
+    /* PS3_TEST100: prize and options rooms reuse g_s2m_scene.
+       Never reuse the track's per-piece pass/rotation cache for them. */
+    g_menu_geometry = 1;
     if (room && g_s2m_have_sky) {
         sky_paint(cam.yaw, cam.pitch, cam.roll, &g_s2m_sky, g_focal_x, g_focal_y);
+#ifdef OPENSCREAMER_PS3
+        if (ps89_gpu_only()) ps90_save_sky();
+#endif
     }
     view_setup(&cam);
     g_tri_listing = 1;
@@ -10476,7 +13165,11 @@ void s2m_draw(const s2m_item *it, int n, const s2m_cam *cm, int room)
             for (int o = 0; o < g_s2m_scene.count; o++) {
                 const scene_object *so = &g_s2m_scene.obj[o];
                 g_ground_now = (so->layer == 0);
-                if (so->m) draw_object(so, o, pass, &cam);
+                if (so->m
+#ifdef OPENSCREAMER_PS3
+                    && (pass == 0 || ps112_room_has_glass(so->m, o))
+#endif
+                ) draw_object(so, o, pass, &cam);
                 g_ground_now = 0;
             }
     }
@@ -10484,7 +13177,28 @@ void s2m_draw(const s2m_item *it, int n, const s2m_cam *cm, int room)
         for (int i = 0; i < m; i++) draw_object(&obj[i], (room && g_s2m_have_scene ? g_s2m_scene.count : 0) + i, pass, &cam);
     g_scene = keep_scene;
     raster_flush();
+    g_tri_listing = 0;
+    g_menu_geometry = 0;
+#ifdef OPENSCREAMER_PS3
+    ps106_view_top = keep_top;
+#endif
     g_cy = keep_cy; g_vh = keep_vh;
+#ifdef OPENSCREAMER_PS3
+    ps56_state *st = os_slot(0);
+    if (st && st->probe_capture && st->probe_menu && st->probe_count) {
+        memset(ps113_coverage, 0, sizeof ps113_coverage);
+        ps113_overlay = ps113_coverage;
+    } else {
+        if (st && st->probe_menu) {
+            if (st->probe_full || !st->probe_capture)
+                ps112_menu.cpu_only = 1;
+            st->probe_capture = st->probe_menu = 0;
+            st->probe_count = 0;
+        }
+        if (ps112_can_cache) ps112_remember(it, n, cm);
+    }
+    ps112_profile_draw(ps112_began, 0);
+#endif
 }
 
 /* 0x7f5a2: the picture shown -- through the palette last set -- and the keys and the clock read */
@@ -10492,12 +13206,22 @@ int g_s2m_frames;                                    /* the menu's pictures show
 int s2m_show(void)
 {
     static uint8_t all[FB_MAXW * (FB_MAXH + TALL_ROWS)];
+    const uint8_t *picture = all;
+#ifdef OPENSCREAMER_PS3
+    const Uint64 ps112_began = ps112_menu.profile ? SDL_GetPerformanceCounter() : 0;
+#endif
     g_s2m_frames++;
+
+
     if (getenv("OS_SNDWAV")) snd_render(1.0f / 30.0f);  /* (a test: the menu's sound into the file, a frame's worth a frame) */
     fps_draw();                                         /* (the frames a second, F5: the game draws its whole screen again each frame) */
     /* (a taller picture: the menu's 200 rows in the middle, black rows above and below them) --
        shown through the hardware palette as last set (g_s2m_hw), which the fades change */
     g_show_src = g_s2m_hw;
+#ifdef OPENSCREAMER_PS3
+    if (!g_s2m_band && (!ps89_gpu_only() || ps113_overlay)) picture = fb;
+    else
+#endif
     {
         const uint32_t *const was = g_show_src;
         uint8_t black = 0; long least = 1L << 40;
@@ -10510,18 +13234,25 @@ int s2m_show(void)
         memset(all + g_s2m_band * FB_W + FB_W * FB_H, black, (size_t)(g_s2m_band * FB_W));
     }
     if (g_s2m_tex) {
-        show_pixels(g_s2m_tex, all, FB_H + 2 * g_s2m_band);
+        show_pixels(g_s2m_tex, picture, FB_H + 2 * g_s2m_band);
         g_show_src = g_s2m_hw;
         SDL_RenderClear(g_s2m_ren);
-        SDL_RenderCopy(g_s2m_ren, g_s2m_tex, NULL, NULL);
+        OS_RENDER_COPY(g_s2m_ren, g_s2m_tex);
         SDL_RenderPresent(g_s2m_ren);
+
+
+
         res_started();                       /* (a picture shown: this size starts -- the mark for the next start goes) */
     }
+#ifdef OPENSCREAMER_PS3
+    ps112_profile_present(ps112_began);
+    ps113_overlay = NULL;
+#endif
     if (getenv("OS_S2MSHOT")) {                       /* a test: OS_S2MSHOT=<frame>,<file>: that frame written, and the end */
         static int f;
         int at = 0; char name[256] = "menu.ppm";
         sscanf(getenv("OS_S2MSHOT"), "%d,%255s", &at, name);
-        if (++f >= at) { write_ppm_of(name, all, FB_H + 2 * g_s2m_band); g_s2m_closed = 1; }
+        if (++f >= at) { write_ppm_of(name, picture, FB_H + 2 * g_s2m_band); g_s2m_closed = 1; }
     }
     static const struct { SDL_Scancode sdl; uint8_t pc; } map[] = {
         { SDL_SCANCODE_ESCAPE, 0x01 }, { SDL_SCANCODE_RETURN, 0x1c }, { SDL_SCANCODE_KP_ENTER, 0x1c }, { SDL_SCANCODE_SPACE, 0x39 },
@@ -10577,11 +13308,24 @@ int s2m_hundredths(void) { return (int)g_s2m_hundredths; }
    back to the menu when it is left */
 void s2m_race_go(int track)
 {
+    /* PS3_TEST15_RACE */
+    ((void)0);
+    {
+        char msg[100];
+        snprintf(msg, sizeof msg, "151 TRACK=%d", track);
+        ((void)0);
+    }
     char dir[64], num[16];
     if (track < 1 || track > 7) track = 1;
     snprintf(dir, sizeof dir, "build/dec/MAP%d", track);
     snprintf(num, sizeof num, "%d", track);
     setenv("OS_FROM_MENU", "1", 1);
+    ((void)0);
+    ((void)0);
+
+#ifdef OPENSCREAMER_PS3
+    rsxkit_finish();
+#endif
     os_go(3, dir, num);
 }
 
@@ -10606,11 +13350,19 @@ static int s2_menu3d(void)
     g_clip[3] = FB_H;
     g_s2m_tex = sys_texture(FB_W, FB_H + 2 * g_s2m_band);
     g_s2m_closed = 0; g_s2m_ticks = 0; g_s2m_nmesh = 0; g_s2m_nmlb = 0;
+#ifdef OPENSCREAMER_PS3
+    s2m_cache_main_room(0);
+    ps112_invalidate();
+#endif
     if (getenv("OS_CULL")) g_cull = atoi(getenv("OS_CULL"));     /* (a test, as in a race) */
     memset(g_s2m_base, 0xff, sizeof g_s2m_base);
     s2m_clip_start();
     memset(fb, 0, FB_BYTES);
+    
+    ((void)0);
     const int r = s2_menu_run();
+    ((void)0);
+
     const int res = s2_menu_res_change();
     if (res) {                               /* the options page's RESOLUTION line: kept, and the menu again in it, on that page */
         g_cfg.res = res == 2; g_cfg.starting = 0;
@@ -10969,6 +13721,7 @@ static int s2_menu(void)
 
 static int session(int argc, char **argv)
 {
+    ((void)0);
     g_argv = argv; g_argc = argc;
     g_dev = os_dev();
     res_init();
@@ -11110,7 +13863,17 @@ static int session(int argc, char **argv)
     char path_[600];
     snprintf(path_, sizeof path_, "%s/MAP%dOPP.SPL", data, track);
     path *r = calloc(1, sizeof(path));
-    if (path_build(r, path_) != 0) return 1;
+    if (!r) {
+        ((void)0);
+        return 1;
+    }
+
+    if (path_build(r, path_) != 0) {
+        ((void)0);
+        return 1;
+    }
+
+    ((void)0);
 
     sky sk = { 0, 0, NULL };
     snprintf(path_, sizeof path_, "build/dec/MAP%dL/MAP%d.BCK", track, track);
@@ -11180,7 +13943,17 @@ static int session(int argc, char **argv)
     }
 
     static scene sc;
+    ((void)0);
+    ((void)0);
+
     int nobj = scene_load(&sc, gfxdir, track);
+
+    {
+        char msg[100];
+        snprintf(msg, sizeof msg,
+            "183 SCENE OBJECTS=%d", nobj);
+        ((void)0);
+    }
     g_scene = (nobj && g_layer != 2) ? &sc : NULL;
     /* THE REVERSED TRACKS (option bit 8 of 0x1d270).  All the game does:
        the track's data comes from DATA\MAPnI.DAT instead of MAPn.DAT
@@ -11191,7 +13964,9 @@ static int session(int argc, char **argv)
     if (g_reverse && g_scene)
         for (int i = 0; i < sc.ndir; i++) sc.dir[i].angle += (float)M_PI;
     if (os_game() == 2 && g_scene) path_from_road(r, &sc);
+    ((void)0);
     path_drape(r);
+    ((void)0);
     if (g_scene && !getenv("OS_NOCARS") && os_game() != 2) cars_load(gfxdir);
     if (g_scene && !getenv("OS_NOCARS") && os_game() == 2 && !getenv("OS_S2PHYS")) { s2_race_begin(track, gfxdir); s2_race_show(1.0f); }
     if (g_scene && os_game() == 2 && getenv("OS_S2PHYS")) {
@@ -11581,7 +14356,9 @@ static int session(int argc, char **argv)
                 } else {
                     s2_controls(strchr(keys, 'A') != NULL, strchr(keys, 'B') != NULL, strchr(keys, 'L') != NULL, strchr(keys, 'R') != NULL, 0, 0);
                 }
+
                 s2_race_step();
+
             }
             s2_race_show(1.0f);
             if (getenv("OS_S2GHOSTLOG")) s2_race_leave();        /* (a test of time attack's ghost) */
@@ -11644,7 +14421,9 @@ static int session(int argc, char **argv)
     SDL_Renderer *ren = NULL;
     SDL_Window *win = sys_window(&ren);
     if (!win || !ren) return 1;
+
     SDL_Texture *tex = sys_texture(FB_W, FB_H);
+
     (void)tex;
 
     if (os_once(3))
@@ -11700,16 +14479,23 @@ static int session(int argc, char **argv)
     int running = 1, mouse = 0, overhead = 0, shots = 0;
     /* a record's replay, chosen in VIEW RECORDS (0x291f7): the race is set up
        as it was and run from the file; when it runs out, back to the menu */
+
     if (g_intro) intro_init(data, track);
+
     if (!g_intro && getenv("OS_REPLAYFILE") && replay_read(getenv("OS_REPLAYFILE"))) {
         g_rpl_file = 1; g_replay = 1; g_rpl_view = -1;
         race_restart(r);
     }
     float overhead_height = 12000.0f;
+
     path_at(r, t, cam_height, &cam);
+
 
     Uint64 last = SDL_GetPerformanceCounter();
     const double tick = 1.0 / (double)SDL_GetPerformanceFrequency();
+#ifdef PS80_PROFILE
+    ps80_batch ps80_race = {0};
+#endif
     while (running) {
 #ifdef MISTER_HYBRID
         cheats_follow();
@@ -11717,6 +14503,12 @@ static int session(int argc, char **argv)
         /* (the frame's time from the fine clock: in whole milliseconds a 180 Hz screen's
            frames are 5 and 6 by turns) */
         const Uint64 frame_began = SDL_GetPerformanceCounter();
+#ifdef PS80_PROFILE
+        ps80_active = g_s2_on && !(s2_mode & 0x80) &&
+            !paused && !g_s2_pz.on && !s2_replaying() && !g_s2_end_t;
+        ps80_in_scene = 0;
+        memset(&ps80_frame, 0, sizeof(ps80_frame));
+#endif
         float dt = (float)((double)(frame_began - last) * tick);
         last = frame_began;
         if (dt > 0.1f) dt = 0.1f;
@@ -12020,6 +14812,11 @@ static int session(int argc, char **argv)
             static float owed;
             controls_state ct;
             controls_read(&ct);
+#ifdef OPENSCREAMER_PS3
+            controls_state ct2 = {0};
+            const int combat = ps107_combat_active();
+            if (combat) controls_read2(&ct2);
+#endif
             owed += paused || g_s2_pz.on ? 0.0f : dt;
             if (owed > 0.25f) owed = 0.25f;
             while (owed >= s2_every()) {
@@ -12032,7 +14829,12 @@ static int session(int argc, char **argv)
                 /* (the gear controls as HELD: the game changes one gear a press itself -- 0x1f756 reads
                    the key's word and waits for it to be let go, car +0x140 -- and a press handed on
                    for one picture only was lost whenever that picture ran no race step) */
-                s2_controls_pad(ct.throttle, ct.brake, ct.steer, ct.up_held, ct.down_held);
+                if (!s2_replaying() && !(s2_mode & 0x80))
+                    s2_controls_pad(ct.throttle, ct.brake, ct.steer, ct.up_held, ct.down_held);
+#ifdef OPENSCREAMER_PS3
+                if (combat) s2_controls_pad2(ct2.throttle, ct2.brake, ct2.steer, ct2.up_held, ct2.down_held);
+#endif
+
                 s2_race_step();
                 owed -= s2_every();
             }
@@ -12040,8 +14842,12 @@ static int session(int argc, char **argv)
                 static int n;
                 if (++n == atoi(getenv("OS_S2AGAINTEST"))) { unsetenv("OS_S2AGAINTEST"); printf("s2: race again\n"); fflush(stdout); s2_race_again(); }
             }
+
             s2_race_show(owed / s2_every());
+
+
             s2_camera_show(&cam, owed / s2_every());
+
         } else if (mode == RIDE) {
             if (!paused) t += ride_speed * dt;
             while (t >= r->count) t -= r->count;
@@ -12295,7 +15101,37 @@ static int session(int argc, char **argv)
         g_anim_clock = (int)(g_anim_time * 65535.0f);
         mesh_animate_all(g_anim_clock);
         smoke_dump();
-        s2_render(&view, &sk);
+
+
+#ifdef PS80_PROFILE
+        const Uint64 ps80_scene_start = SDL_GetPerformanceCounter();
+        const Uint64 ps80_clear_before = g_helper_time[0];
+        const Uint64 ps80_fill_before = g_helper_time[1];
+        ps80_frame.pre = ps80_scene_start - frame_began;
+        ps80_in_scene = ps80_active;
+#endif
+#ifdef OPENSCREAMER_PS3
+        /* The first two attract title cards paint a whole black frame;
+           turn on GPU scene capture only once the 3D demonstration starts. */
+        const int ps96_attract = g_s2_on && (s2_mode & 0x80);
+        if (g_s2_on && mode == RIDE && !paused && !g_s2_pz.on &&
+            !g_s2_end_t && !g_dialog && !g_cd.on &&
+            (!ps96_attract || g_s2_att.stage >= 3))
+            ps86_begin((float)FB_W, (float)FB_H, 1);
+        if (!ps96_attract || g_s2_att.stage >= 3)
+#endif
+            s2_render(&view, &sk);
+#ifdef PS80_PROFILE
+        ps80_in_scene = 0;
+        const Uint64 ps80_scene_end = SDL_GetPerformanceCounter();
+        ps80_frame.scene = ps80_scene_end - ps80_scene_start;
+        /* Existing helper timers span parallel work. They are not added to
+           SCENE_MS: raster_flush has joined the helper before reading them. */
+        ps80_frame.helper_clear = g_helper_time[0] - ps80_clear_before;
+        ps80_frame.helper_fill = g_helper_time[1] - ps80_fill_before;
+#endif
+
+
         /* the trackside view has no instruments (overlay 0 in the view table) */
         /* 0x1ffec: the whole picture is turned over before the instruments go on */
         if (g_cheat & 0x10)
@@ -12341,6 +15177,20 @@ static int session(int argc, char **argv)
             g_show_fade = g_fade_in;                     /* (the palette's, as the picture is shown) */
             volumes_apply(g_fade_in);
         }
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST111_ATTRACT_RETURN: fade the complete GPU scene (including
+           its sky and credits) and make the last presented frame black.
+           Never try to reconstruct it later from the partial CPU buffer. */
+        if (ps96_attract && g_s2_att.end) {
+            if (g_s2_att.end == 2) {
+                g_show_to_k = 0.0f;
+                g_show_fade = 0.0f;
+                volumes_apply(0.0f);
+            } else if (g_s2_att.black > 0.0f) {
+                volumes_apply(fmaxf(0.0f, 1.0f - g_s2_att.black));
+            }
+        }
+#endif
         if (g_s2_on) rumble_show(!s2_replaying() && !(s2_mode & 0x80) && !g_s2_feel_finished && !g_s2_pz.on);   /* (Screamer 2's: s2_rumble_step) */
         else rumble_show(!g_replay && !g_intro && !g_finished && !g_game_over && !g_dialog && !g_cd.on);
         fps_draw();
@@ -12398,6 +15248,10 @@ static int session(int argc, char **argv)
             sscanf(getenv("OS_SHOTEVERY"), "%d,%199s", &every_, p_);
             if (every_ > 0 && ++n_ % every_ == 0) { snprintf(f_, sizeof f_, "%s_%05d.ppm", p_, n_); write_ppm(f_); }
         }
+#ifdef PS80_PROFILE
+        const Uint64 ps80_convert_start = SDL_GetPerformanceCounter();
+        ps80_frame.overlay = ps80_convert_start - ps80_scene_end;
+#endif
 #ifdef MISTER_HYBRID
         {
             /* MISTER: the helper thread turns the picture into the screen's and
@@ -12411,16 +15265,44 @@ static int session(int argc, char **argv)
 #else
         show_picture(tex);
 #endif
+
+#ifdef PS80_PROFILE
+        const Uint64 ps80_present_start = SDL_GetPerformanceCounter();
+        ps80_frame.convert = ps80_present_start - ps80_convert_start;
+#endif
         const double worked = (double)(SDL_GetPerformanceCounter() - frame_began) * tick;
         SDL_RenderClear(ren);
-        SDL_RenderCopy(ren, tex, NULL, NULL);
-        SDL_RenderPresent(ren); res_started();
+        OS_RENDER_COPY(ren, tex);
+
+        SDL_RenderPresent(ren);
+        res_started();
+#ifdef PS80_PROFILE
+        const Uint64 ps80_end = SDL_GetPerformanceCounter();
+#endif
         /* no vsync (software renderer, some drivers)?  do not spin flat out.  (This was "under
            4 ms: wait 8", made with 60 Hz screens in mind: on a 180 Hz one a frame is 5.6 ms
            and any that came back a little early was made to miss the next one or two -- the
            rate swung between 180 and 90 with nothing going on.) */
         const double whole = (double)(SDL_GetPerformanceCounter() - frame_began) * tick;
+#ifdef PS80_PROFILE
+        ps80_frame.present = ps80_end - ps80_present_start;
+        ps80_frame.work = ps80_end - frame_began;
+        if (ps80_active && !paused && !g_s2_pz.on && !s2_replaying() && !g_s2_end_t)
+            ps80_record(&ps80_race, frame_began, ps80_end, track,
+                        g_s2_cam_is.view, g_lanes,
+#ifdef OPENSCREAMER_PS3
+                        (!os_slot(0) ||
+                         !((ps56_state *)os_slot(0))->probe_last_gpu) &&
+#endif
+                        os_slot(3) != NULL);
+        else
+            memset(&ps80_race, 0, sizeof(ps80_race));
+        ps80_active = 0;
+#endif
+
+
         if (whole < 0.002) SDL_Delay(2);
+
         {   /* OS_FRAMELOG=1: once a second, how many frames, and how long the port's own work
                on one took (mean and longest), without the wait for the screen */
             static int on = -1, n, slow; static double sum, worst, since;
@@ -12437,6 +15319,9 @@ static int session(int argc, char **argv)
             }
         }
     }
+#ifdef PS80_PROFILE
+    ps80_active = ps80_in_scene = 0;
+#endif
 #ifdef MISTER_HYBRID
     mister_show_wait();
 #endif
@@ -12449,7 +15334,13 @@ static int session(int argc, char **argv)
         c->report = 1;
     }
     if (records_ok) records_enter(track);        /* 0x2a1a8, 0x28f42 */
-    if (!g_window_closed && !g_intro && !getenv("OS_DRIVE_DEMO") && !getenv("OS_DEMO") && !shot) {      /* 0x21d8c */
+    if (!g_window_closed && !g_intro && !getenv("OS_DRIVE_DEMO") && !getenv("OS_DEMO") && !shot
+#ifdef OPENSCREAMER_PS3
+        /* s2_attract_draw already completed its fade. After presentation,
+           CPU fb may contain only sky and HUD, not the RSX geometry. */
+        && !(g_s2_on && (s2_mode & 0x80))
+#endif
+    ) {      /* 0x21d8c */
         Uint32 t0 = SDL_GetTicks();
         {
 #ifdef MISTER_HYBRID
@@ -12462,7 +15353,7 @@ static int session(int argc, char **argv)
                 volumes_apply(f);
                 show_picture(tex);
                 SDL_RenderClear(ren);
-                SDL_RenderCopy(ren, tex, NULL, NULL);
+                OS_RENDER_COPY(ren, tex);
                 SDL_RenderPresent(ren);
                 SDL_PumpEvents();
             }

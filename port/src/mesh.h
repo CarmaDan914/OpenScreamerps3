@@ -38,6 +38,14 @@
 
 typedef struct { float x, y, z; } vec3;
 
+/* TEST105: signed 16-bit UVs are exactly representable in float. Convert
+   once at asset load instead of for every visible corner on the PPU. */
+#ifdef OPENSCREAMER_PS3
+typedef float mesh_uv_coord;
+#else
+typedef int16_t mesh_uv_coord;
+#endif
+
 typedef struct {
     /* the arrays are allocated by mesh_load_at() to the size the object needs (the
        MESH_MAX_* numbers are only the most one object may have) */
@@ -96,7 +104,7 @@ typedef struct {
      * record carries no texture coordinates" was true and beside the point:
      * they are per vertex, not per face.
      */
-    int16_t (*uv)[2];
+    mesh_uv_coord (*uv)[2];
     /* distance between the front and rear axles, from the positions of the
        wheel blocks (0 for anything that is not a car).  The game derives the
        same number when it sets a car up (0x136c8). */
@@ -166,6 +174,9 @@ typedef struct {
             block[MESH_MAX_PARTS];
     uint8_t *face_block;
     int     nframes;
+#ifdef OPENSCREAMER_PS3
+    int     last_pose;               /* PS3_TEST114: last applied discrete pose */
+#endif
     int     nparts;
     struct mesh_part {
         int vbase, vcount, fbase, fcount;

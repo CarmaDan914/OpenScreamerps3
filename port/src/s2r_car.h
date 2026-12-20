@@ -315,7 +315,7 @@ static void FUN_0001257f(int path, int node, uint32_t r2, uint32_t r3, float t)
 static void FUN_00019aaa(int car, int side, int corner, uint32_t r3, float share, float force)
 {
     (void)r3;
-    if (U8(0x130d10) & 0x80) return;
+    if (U32(0x130d10) & 0x80) return;
     s2_knock_note(car, force);                   /* (the port's own: the controller's rumble, s2_feel_read) */
     const uint32_t count = (uint32_t)car + 0x1c + 4u * (uint32_t)side;
     F32(count) = (float)((1.0L - share) * force / 20000.0f + F32(count));
@@ -426,9 +426,36 @@ static void FUN_00011c0c(int out, int paths, int nodes, uint32_t head, int file)
         if (p) p = (uint32_t)FUN_00012462((int)p, 0);
         U32(paths + 4 * i) = p;
         FUN_0004ee3a((uint32_t)file, p, 0x30);
+
+#ifdef OPENSCREAMER_PS3
+        for (uint32_t off = 0; off < 0x30; off += 4)
+            U32(p + off) =
+                __builtin_bswap32(U32(p + off));
+
+
+        if (I32(p + 0x1c) < 0 ||
+            I32(p + 0x1c) > 4096) {
+            FUN_000ae662(1);
+            return;
+        }
+#endif
+
         const int n = I32(p + 0x1c);
         U32(nodes + 4 * i) = s2m_malloc((uint32_t)n * 0x2cu);
         FUN_0004ee3a((uint32_t)file, U32(nodes + 4 * i), n * 0x2c);
+
+#ifdef OPENSCREAMER_PS3
+        for (int j = 0; j < n; j++) {
+            uint32_t node =
+                U32(nodes + 4 * i) +
+                (uint32_t)j * 0x2c;
+
+            for (uint32_t off = 0; off < 0x2c; off += 4)
+                U32(node + off) =
+                    __builtin_bswap32(U32(node + off));
+        }
+#endif
+
         I32(p + 0x1c) = 0;
         FUN_00012512(p, I32(nodes + 4 * i), n);
     }
@@ -567,7 +594,7 @@ static void FUN_000126ad(int rec, float t)
 #define HOOK_12dff
 static void FUN_00012dff(int camera, int move)
 {
-    if (U8(0x11f0a8) & 8) return;
+    if (U32(0x11f0a8) & 8) return;
     if (U8(camera + 0xae0) & 4) I32(camera + 0x30) = 1;
     if ((U8(0x11f14c) & 1) && I32(camera + 0xae4) == 6 && I32(U32(camera + 0xadc)) != I32(0x11f0d0)) FUN_00012d31(camera, 2);
     if (move) {
@@ -778,10 +805,10 @@ static void FUN_000201ee(int car, int by)
     I32(car + 0x4a8) += by;
     if (I32(car + 0x4a8) <= I32(car + 0x4ac)) return;
     I32(car + 0x4ac) = I32(car + 0x4a8);
-    if (!(U8(0x130d10) & 0x80)) {
+    if (!(U32(0x130d10) & 0x80)) {
         if (I32(car + 0xb4) && !(F32(car + 0xc3c) >= F32(car + 0xc40))) {
             F32(car + 0xc40) = F32(car + 0xc3c);
-            if (!(F32(car + 0xc40) >= F32(0x130d18)) && !(U8(0x130d11) & 1)) {
+            if (!(F32(car + 0xc40) >= F32(0x130d18)) && !(U32(0x130d10) & 0x100)) {
                 F32(0x130d18) = F32(car + 0xc40);
                 FUN_00037e06(0x132fa5, 0, 0, 0, F32(0x130d18));
                 if (I32(car) == I32(0x11f0d0)) F32(0x13307c) = 4.0f;
@@ -797,17 +824,17 @@ static void FUN_000201ee(int car, int by)
             U8(car + 0x4c) |= 3;
             F32(car + 4) = (float)((long double)(I32(0x130c48) - I32(car + 0xc30)) * (double)0.2);
             if (I32(car + 0xb4)) {
-                if (!(F32(car + 0xc38) >= F32(0x130d14)) && !(U8(0x130d11) & 1)) {
+                if (!(F32(car + 0xc38) >= F32(0x130d14)) && !(U32(0x130d10) & 0x100)) {
                     F32(0x130d14) = F32(car + 0xc38);
                     FUN_00037e06(0x132fb1, 0, 0, 0, F32(0x130d14));
                 }
-                if (U8(0x130d10) & 0x40) {
+                if (U32(0x130d10) & 0x40) {
                     const int cam = I32(0x1192f4 + 4 * (uint32_t)I32(car));
                     FUN_00012d31(cam, 1);
                     FUN_00012dd8(cam, 0x2b);
                 } else if (I32(car) == I32(0x11f0d0)) {
                     const int cam = I32(0x1192f4);
-                    if (!(U8(0x130d11) & 1) && I32(cam + 0xae4) != 1) I32(0x130d68) = I32(cam + 0xae4);
+                    if (!(U32(0x130d10) & 0x100) && I32(cam + 0xae4) != 1) I32(0x130d68) = I32(cam + 0xae4);
                     FUN_00012d00(cam, (uint32_t)car);
                     FUN_00012d31(cam, 1);
                     FUN_00012dd8(cam, 0xb);
@@ -838,7 +865,9 @@ static void FUN_000204af(int car, int always)
     I32(car + 0x224) = 0;
     for (int wheel = 0; wheel < 4; wheel += 2) {
         const uint32_t kind = 0x11ce00u + (uint32_t)I32(car + 0x5d0 + wheel * 0x70) * 0x24u;
-        if (!always && !((U8(kind) & 4) && I32(car + 0x500) > 0x41a00000)) continue;
+        /* PS3_TEST95: the road flags are a native-endian DWORD (DTR
+           loader). Reading its first byte tests the wrong bits on BE. */
+        if (!always && !((U32(kind) & 4u) && I32(car + 0x500) > 0x41a00000)) continue;
         uint32_t puff;
         switch (U32(kind) & 3) {
         case 1: puff = (uint32_t)car + 0x228u; break;
@@ -916,11 +945,11 @@ static void FUN_0002aeb9(int at, int speed, uint32_t ebx, uint32_t ecx, float hi
 #define HOOK_1ffcc
 static void FUN_0001ffcc(int car, int by)
 {
-    if (U8(0x130d10) & 0x80) return;
+    if (U32(0x130d10) & 0x80) return;
     I32(car + 0x4b0) += by;
     if (I32(car + 0x4b0) <= I32(car + 0x4b4)) return;
     if (I32(car + 0xc30) == 1) I32(0x11ccec + 4 * (uint32_t)I32(car + 0x4b0)) = (int32_t)truncl((long double)F32(car + 0xc38));
-    else if (I32(car) == I32(0x11f0d0) || (U8(0x130d10) & 0x40)) {
+    else if (I32(car) == I32(0x11f0d0) || (U32(0x130d10) & 0x40)) {
         FUN_00037e06(0x132f9a, 0, 0, 0, (float)fabsl((long double)I32(0x11ccec + 4 * (uint32_t)I32(car + 0x4b0)) - F32(car + 0xc38)));
         U8(0x132f99) = '+';
         F32(0x133078) = 4.0f;
@@ -1361,7 +1390,7 @@ static void FUN_0001bef1(int car)
     I32(car + 0x4f4) = (int32_t)truncl((long double)(double)((long double)I32(car + 0x4f4) * (double)0.25));
     F32(car + 0x510) = (float)(double)((double)F32(car + 0x510) * (double)0.25);
     I32(car + 0x4dc) = (int32_t)truncl((long double)(double)((long double)I32(car + 0x4dc) * (double)0.25));
-    if ((U32(car + 0x76c) & 0x7fffffff) == 0 && (U32(car + 0x510) & 0x7fffffff) != 0 && I32(car) == I32(0x11f0c8) && !(U8(0x130d10) & 0x80))
+    if ((U32(car + 0x76c) & 0x7fffffff) == 0 && (U32(car + 0x510) & 0x7fffffff) != 0 && I32(car) == I32(0x11f0c8) && !(U32(0x130d10) & 0x80))
         FUN_000aea54(U32(0x124274), 0x12, 4, 0, 0, 0);
     I32(car + 0x4f8) = (int32_t)truncl((long double)(I32(car + 0x708) + (I32(car + 0x5b8) + I32(car + 0x698) + I32(car + 0x628))) * (double)0.25);
 }
@@ -1425,7 +1454,7 @@ static void FUN_0001b36f(int car)
             squeal = (int32_t)truncl((long double)share * (double)29952.0);
         }
     }
-    if ((I32(car) == I32(0x11f0c8) && !(U8(0x130d10) & 0x80)) || (U8(0x130d10) & 0x40)) {
+    if ((I32(car) == I32(0x11f0c8) && !(U32(0x130d10) & 0x80)) || (U8(0x130d10) & 0x40)) {
         const int slot = ((U8(0x130d10) & 0x40) ? I32(car) + 1 : 1) + 4;
         const uint32_t ground = 0x11ce00u + KIND(0x6b0);
         if (squeal == 0 || I32(ground + 0xc) == 0) {
@@ -1766,7 +1795,14 @@ static void FUN_00016878(int car, float share)
     else if (F32(car + 0x94) > (double)0.8) U32(rec + 0x20) = (fast_back ? 0x400u : 0u) | (fast_front ? 0x8000u : 0u);
     else U32(rec + 0x20) = fast_back ? 0x400u : 0u;
     const ld brake = (ld)F32(car + 0x1e8) + F32(car + 0x1e4);
-    U32(rec + 0x20) |= U32(car + 0xb8) | ((brake == 0.0L || brake != brake) ? 0u : 0x200u);
+    /* PS3_TEST101: these are four individually written x86 flag bytes,
+       not a native-endian word. In particular road lighting at +0xba
+       must occupy bits 16..23, not the damage/brake bits 8..15. */
+    const uint32_t look_flags = (uint32_t)U8(car + 0xb8) |
+        ((uint32_t)U8(car + 0xb9) << 8) |
+        ((uint32_t)U8(car + 0xba) << 16) |
+        ((uint32_t)U8(car + 0xbb) << 24);
+    U32(rec + 0x20) |= look_flags | ((brake == 0.0L || brake != brake) ? 0u : 0x200u);
 #undef PART
 #undef TURNS
 }
@@ -1961,7 +1997,7 @@ static void FUN_00029571(int car, int edx_in)
         const float mean = (float)((((ld)F32(car + 0x574) + F32(car + 0x5e4)) + F32(car + 0x654) + F32(car + 0x6c4)) * (double)0.25);
         for (uint32_t i = 0; i < 4; i++) F32(car + 0x574 + 0x70 * i) = mean;
     } else I32(car + 0x150) = 0;
-    if (I32(car) == I32(0x11f0c8) && !(U8(0x130d10) & 0x80)) {
+    if (I32(car) == I32(0x11f0c8) && !(U32(0x130d10) & 0x80)) {
         if (s2_bits(hard) > 0x461c4000) FUN_000aea54(U32(0x124274), 0xe, 4, 0, 0, 0);
         else if (s2_bits(hard) > 0x457a0000) FUN_000aea54(U32(0x124274), 0xd, 4, 0, 0, 0);
         else if (s2_bits(hard) > 0x43fa0000) FUN_000aea54(U32(0x124274), 0xc, 4, 0, 0, 0);
@@ -2024,7 +2060,7 @@ static void FUN_0002a639(int car)
         if (I32(cone + 0x38) == 0) I32(car + 0xc88) += 1;
         I32(cone + 0x38) = 1;
         I32(cone + 0x34) = I32(cone + 0x38);
-        if (I32(car) == I32(0x11f0c8) && !(U8(0x130d10) & 0x80)) FUN_000aea54(U32(0x124274), 0x10, 4, 0, 0, 0);
+        if (I32(car) == I32(0x11f0c8) && !(U32(0x130d10) & 0x80)) FUN_000aea54(U32(0x124274), 0x10, 4, 0, 0, 0);
     }
     s2_sp = sp0;
 }
@@ -2222,13 +2258,14 @@ static void FUN_000309b0(int path)
 #define HOOK_2baa4
 static void FUN_0002baa4(void)
 {
+
     FUN_0004a455();
     if (!(U8(0x130d10) & 0x20)) { if (U8(0x130d10) & 0x10) FUN_00031b00(0x14, 0x7531u); }
     else FUN_00031c8c(8, 0x7531u);
     FUN_0004af7d();
     FUN_0002da06(0, 0);
     const float step = F32(0x133350);
-    if (!(U8(0x11f0a8) & 0x20) && I32(0x13335c) > 0x40400000) U8(0x11f0a8) |= 0x20;
+    if (!(U32(0x11f0a8) & 0x20) && I32(0x13335c) > 0x40400000) U32(0x11f0a8) |= 0x20;
     I32(0x11cdb4) = 0;
     const int n = I32(0x130c48);
 #define CAR(i) ((int)(0x119300u + 0xcc0u * (uint32_t)(i)))
@@ -2259,6 +2296,7 @@ static void FUN_0002baa4(void)
     for (int i = 0; i < n; i++) FUN_00016878(CAR(i), 1.0f);
     for (int i = 0; i < n; i++) FUN_000167e2(CAR(i));
 #undef CAR
+
 }
 
 /*
@@ -2316,6 +2354,7 @@ static void FUN_0002d59c(int path, int state, int a, int b, float by)
 #define HOOK_2c132
 static void FUN_0002c132(void)
 {
+
     typedef long double ld;
     FUN_0004af7d();
     FUN_0002da06(0, 0);
@@ -2358,6 +2397,7 @@ static void FUN_0002c132(void)
     const float share = !(F32(0x13335c) > F32(0x133364)) ? (float)(((ld)F32(0x13335c) - ((ld)F32(0x133364) - F32(0x133370))) / F32(0x133370)) : 1.0f;
     FUN_00016878(CAR(I32(0x11f0cc)), share);
 #undef CAR
+
 }
 
 /*
@@ -2625,9 +2665,129 @@ static void FUN_0003385b(int out, int a, int b, uint32_t ecx, float share)
  * width, x, font, colour; gap 2); the widest of n of the game's strings (0x3348f: 0x127ed8 from the
  * first, gap 2).
  */
+#ifdef OPENSCREAMER_PS3
+/* PS3_TEST110_PERSIST_PROGRESS: keep native PS3 CHOICE.DAT encoding, but
+   use a stable writable path and publish only a completely written file. */
+#define PS110_CHOICE "/dev_hdd0/game/SCRM00002/USRDIR/openscreamer.s2choice"
+#define PS110_CHOICE_WORDS 0x2077u
+static uint32_t ps110_choice_words[PS110_CHOICE_WORDS];
+
+static void ps110_choice_log(const char *event, const char *path, int err)
+{
+    (void)event; (void)path; (void)err;
+}
+
+/* Check the entire file before altering the game's memory. The word
+   encoding is intentionally unchanged (including native byte order). */
+static int ps110_choice_read(const char *path, int report)
+{
+    FILE *f = (fopen)(path, "rb");
+    if (!f) {
+        if (report) ps110_choice_log("LOAD OPEN FAILED", path, errno);
+        return 0;
+    }
+    int ok = fread(ps110_choice_words, sizeof(uint32_t), PS110_CHOICE_WORDS, f)
+                == PS110_CHOICE_WORDS;
+    if (ok) ok = fgetc(f) == EOF && !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (ok) {
+        for (uint32_t i = 0; i < PS110_CHOICE_WORDS; i++)
+            ps110_choice_words[i] = (ps110_choice_words[i] ^ i) - i * 0x1050cu;
+#define PS110_VALUE(a) ps110_choice_words[((a) - 0x1289ecu) / 4u]
+        ok = PS110_VALUE(0x1289ec) <= 3 && PS110_VALUE(0x1289f0) <= 3 &&
+             PS110_VALUE(0x128a14) <= 4 && PS110_VALUE(0x128a18) <= 3 &&
+             PS110_VALUE(0x128aa0) <= 1 && PS110_VALUE(0x128c28) <= 1 &&
+             PS110_VALUE(0x128db0) <= 1 && PS110_VALUE(0x128f38) <= 1;
+#undef PS110_VALUE
+    }
+    if (!ok && report) ps110_choice_log("LOAD INVALID", path, 0);
+    return ok;
+}
+
+static int ps110_choice_load(void)
+{
+    const char *path = PS110_CHOICE;
+    if (!ps110_choice_read(path, 1)) {
+        path = PS110_CHOICE ".bak";
+        if (!ps110_choice_read(path, 1)) {
+            path = os_path("openscreamer.s2choice");
+            if (!path || strcmp(path, PS110_CHOICE) == 0 ||
+                !ps110_choice_read(path, 1)) return 0;
+        }
+    }
+    for (uint32_t i = 0; i < PS110_CHOICE_WORDS; i++)
+        U32(0x1289ecu + 4u * i) = ps110_choice_words[i];
+    ps110_choice_log("LOAD OK", path, 0);
+    return 1;
+}
+
+static void ps110_choice_save(void)
+{
+    const char *tmp = PS110_CHOICE ".tmp";
+    const char *bak = PS110_CHOICE ".bak";
+    for (uint32_t i = 0; i < PS110_CHOICE_WORDS; i++)
+        ps110_choice_words[i] = (U32(0x1289ecu + 4u * i) + i * 0x1050cu) ^ i;
+    FILE *f = (fopen)(tmp, "wb");
+    if (!f) {
+        ps110_choice_log("SAVE OPEN FAILED", tmp, errno);
+        return;
+    }
+    int ok = fwrite(ps110_choice_words, sizeof(uint32_t), PS110_CHOICE_WORDS, f)
+              == PS110_CHOICE_WORDS;
+    if (fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        ps110_choice_log("SAVE WRITE FAILED", tmp, errno);
+        remove(tmp);
+        return;
+    }
+    if (rename(tmp, PS110_CHOICE) == 0) {
+        ps110_choice_log("SAVE OK", PS110_CHOICE, 0);
+        return;
+    }
+
+    /* Some filesystems reject rename over an existing destination.
+       Preserve a valid previous save before making the second attempt. */
+    const int first_error = errno;
+    if (ps110_choice_read(PS110_CHOICE, 0)) {
+        if (rename(PS110_CHOICE, bak) != 0) {
+            /* The current save is valid; only then may an older backup
+               be discarded to make room for it. */
+            if (remove(bak) != 0 || rename(PS110_CHOICE, bak) != 0) {
+                ps110_choice_log("SAVE BACKUP FAILED", bak, errno);
+                return;
+            }
+        }
+        if (rename(tmp, PS110_CHOICE) == 0) {
+            ps110_choice_log("SAVE OK", PS110_CHOICE, 0);
+            return;
+        }
+        ps110_choice_log("SAVE RENAME FAILED", tmp, errno);
+        if (rename(bak, PS110_CHOICE) != 0)
+            ps110_choice_log("SAVE RESTORE FAILED", bak, errno);
+    } else {
+        /* An existing corrupt save must not block new progress forever.
+           Keep it for inspection; do not touch the previous valid backup. */
+        const char *bad = PS110_CHOICE ".bad";
+        if (rename(PS110_CHOICE, bad) == 0) {
+            if (rename(tmp, PS110_CHOICE) == 0) {
+                ps110_choice_log("SAVE OK", PS110_CHOICE, 0);
+                return;
+            }
+            ps110_choice_log("SAVE RENAME FAILED", tmp, errno);
+            if (rename(bad, PS110_CHOICE) != 0)
+                ps110_choice_log("SAVE RESTORE FAILED", bad, errno);
+        } else ps110_choice_log("SAVE RENAME FAILED", tmp, first_error);
+    }
+}
+#endif
+
 #define HOOK_331dc
 static void FUN_000331dc(void)
 {
+#ifdef OPENSCREAMER_PS3
+    ps110_choice_save();
+#else
     const uint32_t sp0 = s2_sp, buf = s2_push(0x40 + 8), word = buf + 0x40;
     FUN_0004eaed(buf, 0x110fa1u, 0x11eff8u);
     const uint32_t f = FUN_000b6aac(buf, 0x110fb6u);
@@ -2639,6 +2799,7 @@ static void FUN_000331dc(void)
         FUN_000b6d3b(f);
     }
     s2_sp = sp0;
+#endif
 }
 #define HOOK_3327c
 static void FUN_0003327c(uint32_t text, uint32_t y, uint32_t font, uint32_t colour, uint32_t gap)
@@ -2687,9 +2848,36 @@ static void FUN_00032c48(int count, int name)
     for (int i = 0; i < count; i++) {
         const uint32_t path = 0x131f34u + 0x16cu * (uint32_t)i;
         FUN_0004ee3a(file, path, 4);
+
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST22_CAMERA_ENDIAN */
+
+        uint32_t raw_count = U32(path);
+        U32(path) = __builtin_bswap32(raw_count);
+
+
+        if (U32(path) > 15) {
+            U32(path) = 0;
+            break;
+        }
+#endif
+
         if (I32(path) != 0) {
             FUN_0004ee3a(file, path + 4, I32(path) * 0xc);
             FUN_0004ee3a(file, path + 0xb8, I32(path) * 0xc);
+
+#ifdef OPENSCREAMER_PS3
+            for (uint32_t j = 0; j < U32(path) * 3; j++) {
+                U32(path + 4 + j * 4) =
+                    __builtin_bswap32(
+                        U32(path + 4 + j * 4));
+
+                U32(path + 0xb8 + j * 4) =
+                    __builtin_bswap32(
+                        U32(path + 0xb8 + j * 4));
+            }
+
+#endif
         }
     }
     FUN_0004ed79(file, 0);
@@ -2721,10 +2909,16 @@ static void FUN_000336eb(int back, int list, int stride, int n)
 #define HOOK_32d53
 static void FUN_00032d53(void)
 {
+#ifdef OPENSCREAMER_PS3
+    if (ps110_choice_load()) return;
+    ps110_choice_log("LOAD DEFAULTS", PS110_CHOICE, 0);
+    {
+#else
     const uint32_t sp0 = s2_sp, buf = s2_push(0x50 + 8), word = buf + 0x50;
     FUN_0004eaed(buf, 0x110f79u, 0x11eff8u);
     const uint32_t f = FUN_000b6aac(buf, 0x110f8eu);
     if (f == 0) {
+#endif
         FUN_000ae8b0(0x1289ecu, 0x81dcu, 0);
         U32(0x128a34) = 1; U32(0x128a2c) = 2;
         U32(0x128a60) = 0x7fff; U32(0x128a5c) = U32(0x128a60); U32(0x128a64) = 0x5fff; U32(0x128a68) = 2;
@@ -2755,7 +2949,9 @@ static void FUN_00032d53(void)
                 U32(0x128ab0 + at) = 2; U32(0x128ab4 + at) = 2; U32(0x128ab8 + at) = 2;
             }
         }
-    } else {
+    }
+#ifndef OPENSCREAMER_PS3
+    else {
         for (uint32_t i = 0; i < 0x2077u; i++) {
             FUN_000b6b60(word, 4, 1, f);
             U32(0x1289ecu + 4u * i) = (U32(word) ^ i) - i * 0x1050cu;
@@ -2763,6 +2959,7 @@ static void FUN_00032d53(void)
         FUN_000b6d3b(f);
     }
     s2_sp = sp0;
+#endif
 }
 
 /*
@@ -2879,6 +3076,9 @@ static int s2r_grid_car(int car, uint32_t folder, int load, int n, uint32_t buf)
     }
     I32(car + 0x4d0) = (int32_t)truncl(fabsl((ld)(I32(car + 0x5b4) - I32(car + 0x624))));
     I32(car + 0x4c8) = (int32_t)truncl(fabsl((ld)(I32(car + 0x5ac) - I32(car + 0x68c))));
+
+
+
     I32(car + 0x44) = 0;
     I32(car + 0x58) = (int32_t)truncl((ld)F32(car + 0x44));
     F32(car + 0x54) = (float)I32(car + 0x58);
@@ -3035,7 +3235,7 @@ static void FUN_00017726(int car, uint32_t r1, uint32_t r2, int r3)
     }
     lift = (ld)F32(car + 0x500) / F32(car + 0x5c) >= lift ? 0.0f : 1.0f;
     FUN_0002d59c((int)(U32(0x127350) + 0x24u * (uint32_t)I32(car + 0xc4)), car + 0xc4, 0x24 * I32(car + 0xc4), r3, pace);
-    if (!(U8(0x11f0a8) & 0x20)) {
+    if (!(U32(0x11f0a8) & 0x20)) {
         const int32_t k = (int32_t)truncl(((ld)I32(car) * (double)0.4 + (double)3.0) * F32(0x13335c) + (ld)I32(car) * (double)0.4);
         F32(car + 0x1ec) = (k & 3) ? 0.0f : 1.0f;
         FUN_000111d6(car + 0x1e8, 0.0f, 0x28);
@@ -3247,7 +3447,7 @@ static void FUN_0004a488(void)
         U8(car + 0x4c) |= 1;
         I32(car + 4) = 0;
         for (uint32_t i = 0; i < 6; i++) I32(U32(car + 0xb4) + 0xa8 + 4 * i) = 0;
-        if (I32(0x11f0a0) != 0) U8(0x11f0a8) |= 3;
+        if (I32(0x11f0a0) != 0) U32(0x11f0a8) |= 3;
     } else {
         const uint32_t f = U32(0x1330ac) + 0x20u * (uint32_t)I32(0x1330c0);
         U32(0x133350) = U32(f); U32(0x133354) = U32(f + 4);
@@ -3266,8 +3466,8 @@ static void FUN_0004a488(void)
 #define HOOK_4a59a
 static void FUN_0004a59a(void)
 {
-    if (I32(0x1330b4) == 0) return;
-    const int attack = (U8(0x130d10) & 4) != 0;
+    if (I32(0x1330b4) == 0 || !I32(0x1330d0)) return;
+    const int attack = (U32(0x130d10) & 4) != 0;
     const uint32_t f = U32(attack ? 0x1330b0 : 0x1330ac) + 0x20u * (uint32_t)I32(0x1330c4);
     U32(f) = U32(0x133350); U32(f + 4) = U32(0x133354);
     const int32_t was = I32(0x1330c4);
@@ -3436,10 +3636,22 @@ static void FUN_00050b71(int s)
 #define HOOK_50a9c
 static void FUN_00050a9c(int s, int cont, int entry)
 {
+    
+
     if (I32(s + 0x1c) != 0) FUN_00050b71(s);
     const uint32_t sp0 = s2_sp, f = s2r_menu_open(cont, entry, s2_push(0xc0));
     FUN_0004ee3a(f, (uint32_t)s + 0x1c, 4);
     FUN_0004ee3a(f, (uint32_t)s + 0x18, 4);
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST11_ENDIAN */
+    U32(s + 0x1c) = __builtin_bswap32(U32(s + 0x1c));
+    U32(s + 0x18) = __builtin_bswap32(U32(s + 0x18));
+
+#endif
+
+    
+
     U32(s + 4) = FUN_0004f0c6(U32(0x1338c8), 0x1122efu, 0x14u * U32(s + 0x1c));
     if (U32(s + 4) == 0) (void)FUN_0004f033(U32(0x1338c8));
     FUN_0004ee3a(f, U32(s + 4), I32(s + 0x1c) * 0x14);
@@ -3507,6 +3719,28 @@ static void FUN_00051532(int b, int cont, int entry)
     const uint32_t sp0 = s2_sp, f = s2_push(0xc0);
     if (FUN_0004eba5(f, (uint32_t)cont, (uint32_t)entry, 0x112334u) != 0) { FUN_0004eb34(f); FUN_000ae662(0); }
     FUN_0004ee3a(f, (uint32_t)b + 8, 0x18);
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST27_V256_DIMENSIONS */
+    {
+        const uint32_t raw_w = U32(b + 0x10);
+        const uint32_t raw_h = U32(b + 0x14);
+
+        U32(b + 0x10) = __builtin_bswap32(raw_w);
+        U32(b + 0x14) = __builtin_bswap32(raw_h);
+
+    }
+#endif
+
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST12_ENDIAN */
+
+    U32(b + 8) = __builtin_bswap32(U32(b + 8));
+    U32(b + 0x18) = __builtin_bswap32(U32(b + 0x18));
+
+#endif
+
     if (I32(b + 8) != 0x32353656) { FUN_0004ed79(f, 0); (void)FUN_000ae88d(); FUN_000ae662(0); }
     U32(b) = FUN_0004f0c6(U32(0x1338c8), 0x112353u, U32(b + 0x18));
     if (U32(b) == 0) (void)FUN_0004f033(U32(0x1338c8));
@@ -3617,7 +3851,16 @@ static void FUN_00011298(uint32_t room, uint32_t r1, uint32_t r2, uint32_t r3)
     int paths = 0, models = 0;
     FUN_0004ee3a(file, head, 4);
     while (FUN_0004ee3a(file, rec, 100) == 100) {
+        
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST20_PTH */
+        for (uint32_t off = 0x48; off <= 0x60; off += 4)
+            U32(rec + off) =
+                __builtin_bswap32(U32(rec + off));
+
+#endif
         const uint32_t kind = U32(rec + 0x60) & 7;
+
         if (kind == 1 || kind == 2) {
             const uint32_t i = FUN_000ae5f4(rec + 0xe) - 1u, d = kind == 1 ? 0 : 0x118u;
             FUN_00011c0c((int)(0x118afcu + d + 4 * i), (int)(0x118b24u + d + 0xc * i), (int)(0x118b9cu + d + 0xc * i), rec, (int)file);
@@ -3662,6 +3905,8 @@ static void FUN_00011298(uint32_t room, uint32_t r1, uint32_t r2, uint32_t r3)
     FUN_0004ed79(file, 0);
     I32(0x1192d0) = models;
     I32(0x1192d4) = paths;
+
+
     FUN_0004bd1b(0x11da14, 0x11d6f4);
     for (int i = 0; i < paths - 1; i++) {
         U32(U32(0x118afcu + 4u * (uint32_t)i) + 4) = U32(0x118b00u + 4u * (uint32_t)i);
@@ -3737,7 +3982,16 @@ static int FUN_0003519f(int n, uint32_t name, uint32_t r2, uint32_t r3)
         if (FUN_0004eba5(file, cont, entry, 0x11102cu) != 0) FUN_0004eb34(file);
         FUN_0004ee3a(file, head, 4);
         while (FUN_0004ee3a(file, rec, 100) == 100) {
-            const uint32_t kind = U32(rec + 0x60) & 7;
+            
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST20_PTH */
+        for (uint32_t off = 0x48; off <= 0x60; off += 4)
+            U32(rec + off) =
+                __builtin_bswap32(U32(rec + off));
+
+#endif
+        const uint32_t kind = U32(rec + 0x60) & 7;
+
             if (kind == 1 || kind == 2) {
                 const uint32_t d = kind == 1 ? 0 : 0x118u, k = (uint32_t)i;
                 FUN_00011c0c((int)(0x118afcu + d + 4 * k), (int)(0x118b24u + d + 0xc * k), (int)(0x118b9cu + d + 0xc * k), rec, (int)file);
@@ -3848,7 +4102,15 @@ static void FUN_00038d48(void)
 {
     if (I32(0x128a44) == 0) (void)FUN_0004d630(0, 0);
     FUN_0004cca5(0, 0);
+#ifdef OPENSCREAMER_PS3
+    /* The menu has the actual controller snapshot: do not reinterpret
+       it through the DOS keyboard/joystick records (including on return
+       from a race, when those records can refer to driving controls). */
+    for (uint32_t i = 0; i < 6; i++)
+        I32(0x1277b0u + 4*i) = (s2m_pad_bits & (1u << i)) ? 0x3ff : 0;
+#else
     if (I32(0x11f298) != 0) FUN_00031888(0x127708);
+#endif
     FUN_0004adf8();
     FUN_00038462();
 }
@@ -4270,7 +4532,24 @@ static uint64_t FUN_00038996(int enter, uint32_t r1)
 {
     static const struct { uint32_t key, bit; } keys[6] = { { 0x01, 0x20 }, { 0x1c, 0x10 }, { 0x50, 2 }, { 0x48, 1 }, { 0x4b, 4 }, { 0x4d, 8 } };
     uint32_t result = 0;
+#ifdef OPENSCREAMER_PS3
+    /* All single-player menu pages share this decoder. The console uses
+       X/START for confirm everywhere, not the DOS race-controls filter.
+       Keep the held key visible, but return a new press only once. */
+    if (I32(0x11f298) != 0) {
+        static const uint32_t map[6] = { 0x10, 0x20, 4, 8, 2, 1 };
+        uint32_t key = 0;
+        for (unsigned i = 0; i < 6; i++)
+            if (s2m_pad_bits & (1u << i)) { key = map[i]; break; }
+        result = key != 0 && U32(0x131f20) != key;
+        U32(0x131f20) = key;
+        return (uint64_t)r1 << 32 | result;
+    }
+#endif
     const int pad = I32(0x11f298) != 0 ? (int)FUN_00038b2c(0, 0, enter) : 0;
+
+
+
     if (pad == 1) result = 1;
     else if (pad == -1) result = 0;
     else {
@@ -4295,6 +4574,17 @@ static uint32_t FUN_00038b2c(int player, int every, int enter)
 {
     static const uint32_t bit[6] = { 0x10, 0x20, 4, 8, 2, 1 };
     const uint32_t rec = 0x127708u + 0xc0u * (uint32_t)player, held = 0x131f20u + 4u * (uint32_t)player;
+#ifdef OPENSCREAMER_PS3
+    if (ps106_split_active && (unsigned)player < 2u) {
+        const uint32_t bits = player == 0 ? s2m_pad_bits : ps106_pad2_bits;
+        for (uint32_t i = 0; i < 6; ++i) {
+            if (!(bits & (1u << i))) continue;
+            if (U32(held) != bit[i]) { U32(held) = bit[i]; return 1; }
+            return 0xffffffffu;
+        }
+        return 0;
+    }
+#endif
     for (uint32_t i = 0; i < 6; i++) {
         const uint32_t c = rec + 4 + 0x1c * i;
         const int32_t v = I32(rec + 0xa8 + 4 * i);
@@ -4470,6 +4760,9 @@ static void FUN_00038d8d(void)
     FUN_00051664(0x1338ccu, 0);
     (void)FUN_0005105e(0x12420cu, 0x1338cc);
     FUN_000504f2(0x1338cc, -1, -1, -1, -1, -1, -1);
+#ifdef OPENSCREAMER_PS3
+    s2m_cache_main_room(1);
+#endif
     do {
         FUN_00038d48();
         clock = (float)(double)((ld)F32(0x133350) * (double)0.2 + (double)clock);
@@ -4526,6 +4819,9 @@ static void FUN_00038d8d(void)
         }
         FUN_0007f5a2(0, 0);
     } while ((U32(0x1324a0) & 0x7fffffff) == 0);
+#ifdef OPENSCREAMER_PS3
+    s2m_cache_main_room(0);
+#endif
     FUN_000358b9();
     FUN_00044f72(0x113288, 0);
     s2_sp = sp0;
@@ -4548,9 +4844,19 @@ static void FUN_00038d8d(void)
 #define HOOK_38540
 static void FUN_00038540(void)
 {
-    const uint32_t fade = U32(0x7e428);
+        const uint32_t fade = U32(0x7e428);
     int r = 0;
-    if (s2m_resume == 2) { s2m_resume = 0; s2m_attract_done(); goto after_attract; }
+    if (s2m_resume == 2) {
+        s2m_resume = 0;
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST111: the old title assets belong to the previous menu
+           session. Invalidate its logo models, backdrop and viewport so
+           FUN_0003ff37 reloads the correct size's logo BKK and palette. */
+        FUN_00044f72(0x113240, 0);
+#endif
+        s2m_attract_done();
+        goto after_attract;
+    }
     if (s2m_resume == 3) { s2m_resume = 0; r = 0; goto after_replay; }
     if (s2m_resume) { s2m_resume = 0; r = 0; goto after_race; }
     I32(0x1324d8) = 1;
@@ -4588,7 +4894,14 @@ static void FUN_00038540(void)
             FUN_0004d7c0(I32(0x130d5c) >> 7, I32(0x130d5c) >> 7);
             if (I32(0x128a44) == 0) { (void)FUN_0004d738(0, 0); FUN_0004d5b4(2, 1); }
         }
-        if (I32(0x132494) == 0x3c9ac) FUN_00041fcf();
+        
+#ifndef OPENSCREAMER_PS3
+        if (I32(0x132494) == 0x3c9ac)
+            FUN_00041fcf();
+#endif
+        /* PS3_TEST97_STARTUP_INTRO: leave 0x3c9ac selected so the
+           common dispatcher runs the now working attract sequence. */
+
 after_attract:
         while (I32(0x132494) != 0) s2_dispatch(U32(0x132494));
         if (I32(0x1324e0) == 0) FUN_00044f72(0x11343c, 0);
@@ -4620,6 +4933,8 @@ after_race:
                 I32(0x128a5c) = I32(0x130d5c);
                 U32(0x128a60) = U32(0x130d60);
                 U32(0x128a64) = U32(0x130d58);
+                
+
                 switch (U32(0x1324dc)) {
                 case 0:
                     if (I32(0x1324e4) != 0) {
@@ -4639,6 +4954,8 @@ after_race:
                 default: break;
                 }
             }
+            
+
             I32(0x1324e0) = 0;
             I32(fade + 8) *= 3; I32(fade + 0xc) *= 3;
         }
@@ -4665,6 +4982,9 @@ after_race:
 #define HOOK_3b674
 static void FUN_0003b674(void)
 {
+
+
+
     typedef long double ld;
     const uint32_t sp0 = s2_sp, fp = s2_push(0x80) + 0x80;
     const uint32_t look = fp - 0x74, cam = fp - 0x5c, target = fp - 0x50;
@@ -4674,6 +4994,9 @@ static void FUN_0003b674(void)
     FUN_00044587(0x113340);
     FUN_00011906();
     FUN_0003519f(4, 0x1112a0u, 0, 0);
+
+
+
     for (uint32_t i = 0; i < 4; i++) {
         const uint32_t slot = 0x130fe0u + 8 * i, m = U32(0x11da14u + 0x1cu * (U32(0x130fe0) + i) + 0xc);
         FUN_0004be04(0x11da14, 0x11d6f4, (int)slot);
@@ -4708,7 +5031,18 @@ static void FUN_0003b674(void)
             I32(m + 0x1c) = 0;
         }
         FUN_000753a0(0x11d6f4u, 0);
+        
+#ifdef OPENSCREAMER_PS3
+        /* PS3_TEST72_ARCADE_GATE */
+        const int raw_key = (int)FUN_00038996(1, 0);
+
+        const int key = raw_key != 0 &&
+            (U32(0x132498) & 0x7fffffff) == 0;
+
+#else
         const int key = (int)FUN_00038996(1, 0) != 0 && (U32(0x132498) & 0x7fffffff) == 0;
+#endif
+
         I32(0x131f1c) = key;
         if (key) {
             if (I32(0x131f20) == 0x10) { U32(0x132498) = 0x3f800000u; I32(0x132494) = 0x4189f; FUN_000aea54(U32(0x124274), 1, 0, 0, 0, 0); }
@@ -4754,7 +5088,7 @@ static void FUN_00011d6f(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, flo
         F32(0x1192e4) = (float)(double)((double)F32(0x1192e4) - (ld)F32(0x133350) * (float)6.28318548f * (double)0.7);
         if (0.0f > F32(0x1192e4)) F32(0x1192e4) = (float)((ld)F32(0x1192e4) + (float)6.28318548f);
         const uint32_t slot = 0x11918cu + 8 * i, path = U32(0x118d2cu + 4 * i), m = U32(0x11da14u + 0x1cu * U32(slot) + 0xc);
-        const int moving = !(U8(path + 0x60) & 8);
+        const int moving = !(U32(path + 0x60) & 8);
         if (I32(0x1192e0) == 4 && moving) {
             FUN_0004bc03(0x110158u, slot, 0x11da14);
             const uint32_t parts = U32(0x11da24u + 0x1cu * U32(slot));
@@ -4880,6 +5214,7 @@ static void FUN_00035916(int n, int first, int field, uint8_t kind, int size, in
 #define HOOK_3ff37
 static void FUN_0003ff37(void)
 {
+    /* PS3_TEST09 */
     typedef long double ld;
     const uint32_t sp0 = s2_sp, fp = s2_push(0x80) + 0x80, line = fp - 0x60, music = fp - 0x50;
     int cursor = 0;
@@ -4908,6 +5243,7 @@ static void FUN_0003ff37(void)
         const uint32_t r = 0x1314a4u + 0x28u * u;
         U32(r + 8) = u; U32(r + 4) = u + 0x41; I32(r + 0x24) = 0; I32(r + 0xc) = 1; U32(r + 0x1c) = 0x3f800000u; U32(r + 0x20) = 0x3f800000u;
     }
+
     idle = 30.0f;
     do {
         FUN_00038d48();
@@ -4988,7 +5324,7 @@ static void FUN_0003ff37(void)
         }
         FUN_000753a0(0x11d6f4u, 0);
         if (I32(0x1324c4) == 0) {
-            FUN_0003327c(U32(0x127ed8), 4, 0, 1, 2);
+        FUN_0003327c(U32(0x127ed8), 4, 0, 1, 2);
             FUN_0003327c(U32(0x127edcu + 4u * U32(0x1289ec)), 0xaf, 1, 1, 2);
         } else {
             FUN_0003327c(U32(0x128044), 4, 0, 1, 2);
@@ -5271,6 +5607,10 @@ static void FUN_000420c0(void)
         }
         FUN_0003327c(U32(0x127f04), 4, 0, 1, 2);
         int y = 0x30, names = 0x79;
+        /* PS3_TEST97: layout from the actual displayed font, not the
+           legacy DOS font record (whose height is zero on PS3). */
+        const int line = s2m_line_height();
+        const int pitch = (line * 6) / 5;
         for (int r = 0; r < 9 + S2_RES_ROW; r++) {
             const int i = S2_RES_ROW && r > 1 ? r - 1 : r;
             const int lit = (U32(0x4ce0a) & 0x20) == 0 && row == r;
@@ -5290,8 +5630,7 @@ static void FUN_000420c0(void)
                 else FUN_00050f45(0x12420c, 200 * S2K, y * S2K, value, 2, 1, 2 * S2K);
             }
             }
-            y = S2_HI ? (int32_t)truncl((double)((ld)I32(U32(0x124250) + 0x60) * (double)1.2 * (double)0.5 + (double)y))     /* (STARTH: the H font is twice as tall) */
-                       : (int32_t)truncl((double)((ld)I32(U32(0x124250) + 0x60) * (double)1.2 / 1.0L + (double)y));
+            y += pitch;
         }
         if ((U32(0x132498) & 0x7fffffff) != 0) F32(0x13249c) = (float)((ld)F32(0x133350) * 2.0f + F32(0x13249c));
         if (I32(0x13249c) >= 0x3f800000) { F32(0x13249c) = 1.0f; U32(0x1324a0) = 0x3f800000u; }
@@ -5416,10 +5755,15 @@ static void s2r_menu_model(uint32_t name, uint32_t slot)
 static void FUN_00044587(int list)
 {
     const uint32_t sp0 = s2_sp, fp = s2_push(0x130) + 0x130, buf = fp - 0xb0, entry = fp - 0x130;
+    
     uint32_t p = (uint32_t)list;
-    while (I32(p) != -1) p += 4;
+    
+    while (I32(p) != -1) {
+        p += 4;
+    }
     FUN_00044f72((int)(p + 4), 1);
     for (p = (uint32_t)list; I32(p) != -1; p += 4) {
+        
         const uint32_t k = U32(p);
         if (I32(0x1323ccu + 4 * k) != 0) continue;
         I32(0x1323ccu + 4 * k) = 1;
@@ -5655,7 +5999,7 @@ static void FUN_00043914(void)
     FUN_0004bda7(0x11da14, 0x11d6f4);
     I32(0x132494) = 0;
     if (I32(0x1324e4) == 0) {
-        if (!(U32(0x11934c) & 2)) {
+        if (!(U8(0x11934c) & 2)) {
             U32(0x132384) = U32(0x130c48);
             for (int i = 0; i < I32(0x130c48); i++) {
                 const uint32_t car = 0x119300u + 0xcc0u * (uint32_t)i, at = 4u * U32(car + 0xc30), e = 0x130c58u + 0x2cu * (uint32_t)i;
@@ -5733,6 +6077,10 @@ static void FUN_00043914(void)
                         if (I32(races + 4) == 0) { if (U32(0x128aa0) != 0 && I32(0x128c28) != 0 && I32(0x128db0) != 0 && I32(0x128f38) != 0) I32(0x128a14) = 4; }
                         else I32(0x128a14) = I32(0x128a14) < I32(races + 4) ? I32(races + 4) : I32(0x128a14);
                         I32(0x1324c4) = 1;
+#ifdef OPENSCREAMER_PS3
+                        /* Commit newly earned unlocks before leaving the results page. */
+                        FUN_000331dc();
+#endif
                     } else I32(0x1324c4) = 2;
                 } else if (I32(0x1324e4) == 1 || I32(0x1324e4) == 2)
                     I32(0x1324c4) = I32(0x128a6cu + 0xcu * U32(table + 4)) == I32(0x1289ec) ? 1 : 2;
@@ -6149,6 +6497,11 @@ static void FUN_0003988d(void)
     I32(0x132494) = 0;
     FUN_0004eaed(0x130bc8u, 0x11121cu, S2_SET);
     FUN_00044587(0x113240);
+#ifdef OPENSCREAMER_PS3
+    ps106_split_mode(1);
+    U32(0x131f20) = 0;
+    U32(0x131f24) = 0;
+#endif
     prev[0] = (int)U8(0x1289f4) - 0x41; prev[1] = (int)U8(0x1289f8) - 0x41;
     letter[0] = prev[0]; letter[1] = prev[1];
     for (int i = 0; i < 0x40; i++) FUN_000361dc((int)(0x1314a4u + 0x28u * (uint32_t)i), i);
@@ -6177,7 +6530,9 @@ static void FUN_0003988d(void)
     for (int k = I32(0x1289f0); k != 0; k--) FUN_000336eb(1, 0x130ec0, 0xc, 4);
     do {
         FUN_00038d48();
+#ifndef OPENSCREAMER_PS3
         FUN_00031888(0x1277c8);
+#endif
         FUN_00051b02(0, 0, U32(0x1323c8) + 8, U32(U32(0x1323c8)));
         for (uint32_t p = 0; p < 2; p++) {
             const uint32_t held = 0x131f20u + 4 * p, team = 0x1289ecu + 4 * p;
@@ -6248,6 +6603,9 @@ static void FUN_0003988d(void)
                 FUN_0003661d(letter[p] + 0x41, (int)p * 0x1a, (int)p * 0x1a + 0x1a);
                 for (uint32_t k = p * 0x1a; k < p * 0x1a + 0x1a; k++) FUN_00036245((int)(0x1314a4u + 0x28u * k), letter[p], prev[p], k * 0x28u, blink[p], base + 1);
             }
+#ifdef OPENSCREAMER_PS3
+            s2m_split_view((int)p);
+#endif
             if (ready[p] == 0) {
                 if (p != 0) I32(0x134794) += (S2_HI ? 0x1fe00 : 0x7f80);
                 FUN_000753a0(0x11d6f4u, 0);
@@ -6269,6 +6627,9 @@ static void FUN_0003988d(void)
                 FUN_0004eaed(line, 0x11124cu, U32(0x12805c), (uint32_t)(p == 0) + 0x31u);
                 FUN_0003327c(line, p * 0x66 + 0x32, 1, 1, 2);
             }
+#ifdef OPENSCREAMER_PS3
+            s2m_split_view(-1);
+#endif
         }
         if ((U32(0x132498) & 0x7fffffff) != 0) F32(0x13249c) = (float)((ld)F32(0x133350) * 4.0f + F32(0x13249c));
         if (I32(0x13249c) >= 0x3f800000) { F32(0x13249c) = 1.0f; U32(0x1324a0) = 0x3f800000u; }
@@ -6282,6 +6643,9 @@ static void FUN_0003988d(void)
         FUN_000512f1(F32(0x13249c), 0, 0, 0);
         FUN_0007f5a2(0, 0);
     }
+#ifdef OPENSCREAMER_PS3
+    ps106_split_mode(0);
+#endif
     FUN_000358b9();
     FUN_00044f72(0x113240, 0);
     s2_sp = sp0;
@@ -6306,6 +6670,11 @@ static void FUN_0003a870(void)
     I32(0x132494) = 0;
     FUN_0004eaed(0x130bc8u, 0x111260u, S2_SET);
     FUN_00044587(0x1133d4);
+#ifdef OPENSCREAMER_PS3
+    ps106_split_mode(1);
+    U32(0x131f20) = 0;
+    U32(0x131f24) = 0;
+#endif
     FUN_000ae6e3(0x1338ccu, U32(U32(0x1323c8) + 4), 0x300);
     FUN_00051664(U32(U32(0x1323c8) + 4), 0);
     (void)FUN_0005105e(0x12420cu, U32(U32(0x1323c8) + 4));
@@ -6335,7 +6704,9 @@ static void FUN_0003a870(void)
     do {
         FUN_00038d48();
         FUN_00051b02(0, 0, U32(0x1323c8) + 8, U32(U32(0x1323c8)));
+#ifndef OPENSCREAMER_PS3
         FUN_00031888(0x1277c8);
+#endif
         if (U8(0x100003) != 0) { U32(0x1324a0) = 0x3f800000u; U32(0x132498) = 0x3f800000u; I32(0x132494) = 0x3988d; }
         for (uint32_t p = 0; p < 2; p++) {
             const uint32_t held = 0x131f20u + 4 * p, chosen = 0x128a04u + 4 * p, box = 0x1289fcu + 4 * p;
@@ -6395,6 +6766,9 @@ static void FUN_0003a870(void)
             U32(0x131eb0) = U32(e); I32(0x131eb4) = I32(e + 4) + 600; I32(0x131eb8) = I32(e + 8) + 0x4b0;
             U32(0x131ea4) = 0x780; U32(0x131ea8) = 0; U32(0x131eac) = 0;
             FUN_0007e8b4(0x131ea4, 0);
+#ifdef OPENSCREAMER_PS3
+            s2m_split_view((int)p);
+#endif
             if (ready[p] == 0) {
                 if (p != 0) I32(0x134794) += (S2_HI ? 0x1fe00 : 0x7f80);
                 FUN_000753a0(0x11d6f4u, 0);
@@ -6415,12 +6789,18 @@ static void FUN_0003a870(void)
                 FUN_0004eaed(line, 0x111280u, U32(0x12805c), (uint32_t)(p == 0) + 0x31u);
                 FUN_0003327c(line, p * 0x66 + 0x32, 1, 1, 2);
             }
+#ifdef OPENSCREAMER_PS3
+            s2m_split_view(-1);
+#endif
         }
         if ((U32(0x132498) & 0x7fffffff) != 0) F32(0x13249c) = (float)((ld)F32(0x133350) * 2.0f + F32(0x13249c));
         if (I32(0x13249c) >= 0x3f800000) { F32(0x13249c) = 1.0f; U32(0x1324a0) = 0x3f800000u; }
         if (fabsf(F32(0x13249c)) != 0.0f) FUN_000512f1(F32(0x13249c), 0, 0, 0);
         FUN_0007f5a2(0, 0);
     } while ((U32(0x1324a0) & 0x7fffffff) == 0);
+#ifdef OPENSCREAMER_PS3
+    ps106_split_mode(0);
+#endif
     FUN_000358b9();
     FUN_00044f72(0x1133d4, 0);
     s2_sp = sp0;
@@ -6892,7 +7272,8 @@ static void FUN_0003cbb8(void)
             if (I32(chosen) < 4) {
                 FUN_00051698(100 * S2K, 0x54 * S2K, 0x78 * S2K, 0x44 * S2K);
                 int y = 0x58;
-                for (uint32_t i = 0; i < 5; i++, y += S2_HI ? I32(U32(0x124250) + 0x60) / 2 : I32(U32(0x124250) + 0x60)) {
+                const int line = s2m_line_height();
+                for (uint32_t i = 0; i < 5; i++, y += line) {
                     const int lit = i == U32(0x13237c) && ((U32(0x4ce0a) & 0x3f) < 0x20 || U32(0x1324d4) == 2);
                     FUN_0003327c(U32(0x127f5cu + 4 * i), (uint32_t)y, lit ? 3 : 2, lit ? 3 : 1, 2);
                 }
@@ -7283,7 +7664,7 @@ static double FUN_000245a3(void)
         }
         const float knock = (float)sqrt((double)((ld)rel[1] * rel[1] + (ld)rel[0] * rel[0] + (ld)rel[2] * rel[2]));
         FUN_0002aeb9((int)point, (int)mid, 0, 0, knock, 1);
-        if ((ca == I32(0x11f0c8) || cb == I32(0x11f0c8)) && I32(0x11cdb4) == 0 && !(U8(0x130d10) & 0x80)) {
+        if ((ca == I32(0x11f0c8) || cb == I32(0x11f0c8)) && I32(0x11cdb4) == 0 && !(U32(0x130d10) & 0x80)) {
             const int k = (int32_t)truncl((ld)knock);
             FUN_000aea54(U32(0x124274), k > 0x2710 ? 0x11 : k > 0x1388 ? 0x10 : 0xf, 4, 0, 0, 0);
         }
@@ -7569,6 +7950,11 @@ static void FUN_0001248d(int path)
 static void FUN_00013223(int camera)
 {
     FUN_00014acf(camera);
+    /* PS3_TEST96: never use row -1 or an invalid trackside camera. */
+    if (I32(camera + 0x24) < 0 || I32(camera + 0x24) >= I32(camera + 0xa60)) {
+        FUN_00013f38(camera);
+        return;
+    }
     switch (I32(camera + 0x78 + I32(camera + 0x24) * 0x20)) {
     case 0: FUN_00013514(camera); break;
     case 1: FUN_000135b6(camera); break;
@@ -7689,7 +8075,7 @@ static void FUN_000152f7(int path, int state, int out, uint32_t r3, float t)
 static void FUN_0001f3ce(int car)
 {
     const float raw = F32(0x133354);
-    if ((U8(0x11f0a8) & 0x20) && !(U8(car + 0x4c) & 2)) {
+    if ((U32(0x11f0a8) & 0x20) && !(U8(car + 0x4c) & 2)) {
         F32(car + 0xc38) = (float)((long double)raw + F32(car + 0xc38));
         F32(car + 0xc3c) = (float)((long double)raw + F32(car + 0xc3c));
         const uint32_t at = (uint32_t)car + 0xc44u + 4u * (uint32_t)(I32(car + 0x4b4) % 5);
@@ -7818,8 +8204,49 @@ static void FUN_00013a8e(int camera, uint32_t r1, uint32_t r2, uint32_t r3)
 static double FUN_00014dc0(float a, float b)
 {
     float d = (float)((long double)a - b);
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST35_ANGLE_GUARD */
+    if (((uint32_t)s2_bits(d) & 0x7f800000u) == 0x7f800000u ||
+        d > 100.0f || d < -100.0f) {
+
+
+        if (((uint32_t)s2_bits(d) & 0x7f800000u) ==
+            0x7f800000u) {
+            return 0.0;
+        }
+
+        d = fmodf(d, 6.28318548f);
+    }
+
+    unsigned iterations = 0;
+
+    while (s2_bits(d) > 0x40490fdb) {
+        float next = (float)((long double)d -
+                            (float)6.28318548f);
+
+        if (next == d || ++iterations > 64) {
+            return 0.0;
+        }
+
+        d = next;
+    }
+
+    while (d < -(float)3.14159274f) {
+        float next = (float)((long double)d +
+                            (float)6.28318548f);
+
+        if (next == d || ++iterations > 64) {
+            return 0.0;
+        }
+
+        d = next;
+    }
+#else
     while (s2_bits(d) > 0x40490fdb) d = (float)((long double)d + -(float)6.28318548f);
     while (d < -(float)3.14159274f) d = (float)((long double)d + (float)6.28318548f);
+#endif
+
     return (double)d;
 }
 
@@ -7871,7 +8298,7 @@ static void FUN_0001f756(int car)
         if (0.0f > F32(car + 0x140)) F32(car + 0x140) = 0.0f;
     }
     /* the gearbox: only while the race runs (0x11f0a8 & 0x20); else neutral */
-    if (!(U8(0x11f0a8) & 0x20)) I32(car + 0xc7c) = 0;
+    if (!(U32(0x11f0a8) & 0x20)) I32(car + 0xc7c) = 0;
     else if (I32(car + 0x64) == 0 && U32(car + 0xb4)) {
         /* the player's: a gear control pressed and held the same way as it was (its entry's +0x14) */
         const uint32_t keys = U32(car + 0xb4);

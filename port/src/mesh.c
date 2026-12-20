@@ -11,6 +11,18 @@ static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0]
 static int16_t  rd16(const uint8_t *p) { return (int16_t)((uint16_t)p[0]
     | ((uint16_t)p[1] << 8)); }
 
+/* TEST93: 3DX stores IEEE-754 normal components in little-endian order.
+   Decode the bits as an integer, then copy their representation into a
+   native float. This is correct on both little- and big-endian hosts. */
+static float rdf32(const uint8_t *p)
+{
+    uint32_t bits = rd32(p);
+    float value;
+    _Static_assert(sizeof value == sizeof bits, "3DX requires 32-bit float");
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
 /*
  * THE FACES OF A BLOCK, reached the way the game reaches them.
  *
@@ -92,6 +104,9 @@ static void mesh_pose(mesh *m, int f)
             m->normal[p->fbase + i].z = -(q[2] * v.x + q[5] * v.y + q[8] * v.z) * k;
         }
     }
+#ifdef OPENSCREAMER_PS3
+    m->last_pose = f;
+#endif
 }
 
 float mesh_reach(const mesh *m)
@@ -121,6 +136,9 @@ void mesh_animate_all(int clock16)
         mesh *m = g_moving[i];
         int f = (int)(((long)m->nframes * (clock16 & 0xffff)) >> 16);
         if (f < 0 || f >= m->nframes) f = 0;
+#ifdef OPENSCREAMER_PS3
+        if (m->last_pose == f) continue;
+#endif
         mesh_pose(m, f);
     }
 }
@@ -129,7 +147,8 @@ void mesh_animate_all(int clock16)
 static vec3    s_vert[MESH_MAX_VERT], s_normal[MESH_MAX_FACE], s_vnormal[MESH_MAX_VERT];
 static uint8_t s_ncorner[MESH_MAX_FACE], s_face_block[MESH_MAX_FACE];
 static int32_t s_idx[MESH_MAX_FACE][4], s_material[MESH_MAX_FACE];
-static int16_t s_colour[MESH_MAX_FACE], s_uv[MESH_MAX_VERT][2], s_coll[MESH_MAX_FACE];
+static int16_t s_colour[MESH_MAX_FACE], s_coll[MESH_MAX_FACE];
+static mesh_uv_coord s_uv[MESH_MAX_VERT][2];
 
 static void *keep(const void *from, size_t n)
 {
@@ -262,7 +281,12 @@ static int mesh_fill(mesh *m, const uint8_t *buf, long len)
         m->block[bi].has_vnormal = (no > 0 && no + 4 + 12L * a <= len && (int)rd32(buf + no) == a);
         for (int i = 0; i < a; i++) {
             vec3 vn = { 0.0f, 0.0f, 0.0f };
-            if (m->block[bi].has_vnormal) memcpy(&vn, buf + no + 4 + 12L * i, 12);
+            if (m->block[bi].has_vnormal) {
+                const uint8_t *q = buf + no + 4 + 12L * i;
+                vn.x = rdf32(q);
+                vn.y = rdf32(q + 4);
+                vn.z = rdf32(q + 8);
+            }
             m->vnormal[base + i] = vn;
         }
         for (int i = 0; i < a; i++) {

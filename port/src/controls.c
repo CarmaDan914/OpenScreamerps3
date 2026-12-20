@@ -33,7 +33,21 @@
 
 static SDL_Scancode g_key[6][2];           /* each control's key, and its twin (the other Ctrl, the number pad) */
 static int g_ready, g_menu = 1;
+
+/* PS3_TEST65_PAD */
 static SDL_GameController *g_pad;
+#ifdef OPENSCREAMER_PS3
+/* PS3_TEST106: independent second controller; slot survives menu/race restore. */
+static int ps106_split_menu;
+static unsigned ps106_input_epoch;
+void controls_split_menu(int on)
+{
+    if (ps106_split_menu != !!on) ++ps106_input_epoch;
+    ps106_split_menu = !!on;
+}
+#endif
+
+
 static int g_steer_stick;                  /* the steering last came from the stick */
 static int g_gear_was[2];
 static int g_stick_was[2];                 /* the stick as menu arrows: -1 / 0 / +1, across and up-down */
@@ -108,12 +122,42 @@ const char *controls_key_name(int i)
 
 static void pad_find(void)
 {
+#ifdef OPENSCREAMER_PS3
+    g_pad = os_slot(11);
+
+    if (g_pad) {
+        if (SDL_GameControllerGetAttached(g_pad)) {
+            SDL_GameControllerEventState(SDL_ENABLE);
+            SDL_JoystickEventState(SDL_ENABLE);
+            SDL_GameControllerUpdate();
+
+            return;
+        }
+
+        SDL_GameControllerClose(g_pad);
+        g_pad = NULL;
+        os_slot_set(11, NULL);
+
+    }
+#endif
+
 #ifdef MISTER_HYBRID
     mister_pad_mapping();                               /* MISTER: the core's joystick as a game controller */
 #endif
     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER) && SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) return;
     for (int i = 0; !g_pad && i < SDL_NumJoysticks(); i++)
         if (SDL_IsGameController(i)) g_pad = SDL_GameControllerOpen(i);
+
+#ifdef OPENSCREAMER_PS3
+    if (g_pad) {
+        os_slot_set(11, g_pad);
+        SDL_GameControllerEventState(SDL_ENABLE);
+        SDL_JoystickEventState(SDL_ENABLE);
+        SDL_GameControllerUpdate();
+
+    }
+#endif
+
 }
 
 void controls_menu_mode(int on) { g_menu = on; }
@@ -134,7 +178,11 @@ int controls_pad(int sw[6])
         for (int k = 0; k < 6; k++) sw[k] = (bits >> k) & 1;
         return 1;
     }
+#ifdef OPENSCREAMER_PS3
+    if (!g_pad || !SDL_GameControllerGetAttached(g_pad)) pad_find();
+#else
     if (!g_pad) pad_find();
+#endif
     if (!g_pad) return 0;
     SDL_GameControllerUpdate();
     const int x = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX);
@@ -146,6 +194,97 @@ int controls_pad(int sw[6])
     sw[5] = SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
     return 1;
 }
+
+#ifdef OPENSCREAMER_PS3
+/* PS3_TEST98_MENU_PAD: retain the existing confirm/back and steering
+   bindings, and add physical vertical arrows and stick. Only menus call this. */
+int controls_menu_pad(int sw[6])
+{
+    if (!controls_pad(sw)) return 0;
+    if (getenv("OS_PADTEST6")) return 1;
+    if (!g_pad) return 0;
+    const int y = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY);
+    sw[0] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_START);
+    sw[1] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_BACK);
+    sw[4] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN) || y > 16000;
+    sw[5] |= SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_DPAD_UP) || y < -16000;
+    return 1;
+}
+
+/* Player 2 must never alias player 1, even after disconnect/reconnect.
+   Use the same SDL mapping as player 1, but keep a separate open handle. */
+static SDL_GameController *ps107_second_find(void)
+{
+    if (!g_pad) pad_find();
+    SDL_GameController *second = os_slot(12);
+    if (second && (!SDL_GameControllerGetAttached(second) || second == g_pad)) {
+        SDL_GameControllerClose(second);
+        os_slot_set(12, NULL);
+        second = NULL;
+    }
+    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) return 0;
+    SDL_GameControllerUpdate();
+    if (!second) {
+        const SDL_JoystickID first_id = g_pad ?
+            SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad)) : -1;
+        for (int i = 0; i < SDL_NumJoysticks(); ++i) {
+            if (!SDL_IsGameController(i) ||
+                SDL_JoystickGetDeviceInstanceID(i) == first_id) continue;
+            SDL_GameController *p = SDL_GameControllerOpen(i);
+            if (!p) continue;
+            if (p == g_pad || !SDL_GameControllerGetAttached(p)) {
+                SDL_GameControllerClose(p);
+                continue;
+            }
+            second = p;
+            os_slot_set(12, second);
+            break;
+        }
+    }
+    return second;
+}
+
+int controls_menu_pad2(int sw[6])
+{
+    memset(sw, 0, 6 * sizeof *sw);
+    SDL_GameController *second = ps107_second_find();
+    if (!second) return 0;
+    const int x = SDL_GameControllerGetAxis(second, SDL_CONTROLLER_AXIS_LEFTX);
+    const int y = SDL_GameControllerGetAxis(second, SDL_CONTROLLER_AXIS_LEFTY);
+    sw[0] = SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_A) ||
+            SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_START) ||
+            axis_word(SDL_GameControllerGetAxis(second, SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) > 0x1ff;
+    sw[1] = SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_B) ||
+            SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_BACK) ||
+            axis_word(SDL_GameControllerGetAxis(second, SDL_CONTROLLER_AXIS_TRIGGERLEFT)) > 0x1ff;
+    sw[2] = SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_DPAD_LEFT) || x < -16000;
+    sw[3] = SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || x > 16000;
+    sw[4] = SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) ||
+            SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_DPAD_DOWN) || y > 16000;
+    sw[5] = SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ||
+            SDL_GameControllerGetButton(second, SDL_CONTROLLER_BUTTON_DPAD_UP) || y < -16000;
+    return 1;
+}
+
+void controls_read2(controls_state *out)
+{
+    memset(out, 0, sizeof *out);
+    SDL_GameController *p = ps107_second_find();
+    if (!p) return;
+    const int x = axis_word(SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTX));
+    const int gas = axis_word(SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERRIGHT));
+    const int brake = axis_word(SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERLEFT));
+    const int left = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    const int right = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    out->throttle = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_A) ? 1.0f : gas > 0 ? gas / 1023.0f : 0.0f;
+    out->brake = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_B) ? 1.0f : brake > 0 ? brake / 1023.0f : 0.0f;
+    out->steer = (left || right) ? (float)(left-right) : -x / 1024.0f;
+    out->steer_analog = 1;
+    out->brake_analog = brake > 0;
+    out->up_held = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    out->down_held = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+}
+#endif
 
 /* the game controller's two motors, 0..1 each (the heavy one, the light one).
    Called every picture: the controller is only told when the strength has
@@ -238,6 +377,50 @@ static int as_key(SDL_Event *ev, SDL_Keycode sym, int down)
     ev->key.state = down ? SDL_PRESSED : SDL_RELEASED;
     ev->key.keysym.sym = sym;
     ev->key.keysym.scancode = SDL_GetScancodeFromKey(sym);
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST69_SCANCODE */
+
+    switch (sym) {
+        case SDLK_RETURN:
+            ev->key.keysym.scancode = SDL_SCANCODE_RETURN;
+            break;
+
+        case SDLK_ESCAPE:
+            ev->key.keysym.scancode = SDL_SCANCODE_ESCAPE;
+            break;
+
+        case SDLK_UP:
+            ev->key.keysym.scancode = SDL_SCANCODE_UP;
+            break;
+
+        case SDLK_DOWN:
+            ev->key.keysym.scancode = SDL_SCANCODE_DOWN;
+            break;
+
+        case SDLK_LEFT:
+            ev->key.keysym.scancode = SDL_SCANCODE_LEFT;
+            break;
+
+        case SDLK_RIGHT:
+            ev->key.keysym.scancode = SDL_SCANCODE_RIGHT;
+            break;
+
+        case SDLK_SPACE:
+            ev->key.keysym.scancode = SDL_SCANCODE_SPACE;
+            break;
+
+        case SDLK_PAUSE:
+            ev->key.keysym.scancode = SDL_SCANCODE_PAUSE;
+            break;
+
+        default:
+            break;
+    }
+
+#endif
+
+
     return 1;
 }
 
@@ -278,7 +461,25 @@ static SDL_Keycode button_key(int button)
    the middle, and the menus took keys nobody pressed (Danik, 2026-10-17). */
 int controls_poll(SDL_Event *ev)
 {
+#ifdef OPENSCREAMER_PS3
+    if (!g_pad)
+        pad_find();
+
+    SDL_GameControllerUpdate();
+#endif
+
     static SDL_Keycode down_key[SDL_CONTROLLER_BUTTON_MAX], pending;
+    static SDL_Keycode held[2];
+#ifdef OPENSCREAMER_PS3
+    static unsigned epoch_seen;
+    if (epoch_seen != ps106_input_epoch) {
+        epoch_seen = ps106_input_epoch;
+        memset(down_key, 0, sizeof down_key);
+        memset(held, 0, sizeof held);
+        memset(g_stick_was, 0, sizeof g_stick_was);
+        pending = 0;
+    }
+#endif
     if (!g_pad) pad_find();
     if (pending) {                               /* (the stick straight across: the new arrow after the old one's release) */
         const SDL_Keycode k = pending;
@@ -289,16 +490,30 @@ int controls_poll(SDL_Event *ev)
         switch (ev->type) {
         case SDL_CONTROLLERDEVICEADDED:
             if (!g_pad) g_pad = SDL_GameControllerOpen(ev->cdevice.which);
+#ifdef OPENSCREAMER_PS3
+            if (g_pad)
+                os_slot_set(11, g_pad);
+#endif
+
             continue;
         case SDL_CONTROLLERDEVICEREMOVED:
             if (g_pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad)) == ev->cdevice.which) {
                 SDL_GameControllerClose(g_pad);
                 g_pad = NULL;
+#ifdef OPENSCREAMER_PS3
+                os_slot_set(11, NULL);
+#endif
+
             }
             continue;
         case SDL_CONTROLLERBUTTONDOWN:
         case SDL_CONTROLLERBUTTONUP: {
+#ifdef OPENSCREAMER_PS3
+            if (ps106_split_menu || !g_pad ||
+                ev->cbutton.which != SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad))) continue;
+#endif
             const int b = ev->cbutton.button, down = ev->type == SDL_CONTROLLERBUTTONDOWN;
+
             if (b < 0 || b >= SDL_CONTROLLER_BUTTON_MAX) return 1;
             /* (up as the key it went down as, whatever the menu / race state is now) */
             const SDL_Keycode k = down ? button_key(b) : down_key[b];
@@ -310,7 +525,10 @@ int controls_poll(SDL_Event *ev)
         }
         case SDL_CONTROLLERAXISMOTION: {
             /* the stick pushed over counts as an arrow held, in menus */
-            static SDL_Keycode held[2];
+#ifdef OPENSCREAMER_PS3
+            if (ps106_split_menu || !g_pad ||
+                ev->caxis.which != SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad))) continue;
+#endif
             int ax = ev->caxis.axis == SDL_CONTROLLER_AXIS_LEFTX ? 0 : ev->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY ? 1 : -1;
             if (ax < 0) continue;
             int now = ev->caxis.value > 16000 ? 1 : ev->caxis.value < -16000 ? -1 : 0;

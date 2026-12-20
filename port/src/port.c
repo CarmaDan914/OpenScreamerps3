@@ -1,6 +1,10 @@
 #define OS_PORT_IMPL
 #define _GNU_SOURCE
 #include "os_version.h"
+#ifdef OPENSCREAMER_PS3
+#undef OS_VERSION
+#define OS_VERSION "v0.9.0"
+#endif
 #include "port.h"
 #include <string.h>
 #include <stdint.h>
@@ -217,7 +221,11 @@ static ssize_t mem_read(void *c, char *out, size_t n)
     return (ssize_t)n;
 }
 
+#ifdef OPENSCREAMER_PS3
+static int mem_seek(void *c, off_t *pos, int whence)
+#else
 static int mem_seek(void *c, off64_t *pos, int whence)
+#endif
 {
     membuf *m = c;
     long to = whence == SEEK_SET ? (long)*pos : whence == SEEK_CUR ? m->at + (long)*pos : m->len + (long)*pos;
@@ -675,6 +683,9 @@ void os_init(int argc, char **argv)
     exe[n < sizeof exe ? n : 0] = 0;
     for (char *c = exe; *c; c++) if (*c == '\\') *c = '/';
     { char *s = strrchr(exe, '/'); if (n > 0 && s) *s = 0; else strcpy(exe, "."); }
+#elif defined(OPENSCREAMER_PS3)
+    snprintf(exe, sizeof exe,
+             "/dev_hdd0/game/SCRM00002/USRDIR");
 #else
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n > 0) { exe[n] = 0; char *s = strrchr(exe, '/'); if (s) *s = 0; } else strcpy(exe, ".");

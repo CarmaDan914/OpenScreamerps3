@@ -1,3 +1,8 @@
+
+#ifdef OPENSCREAMER_PS3
+#include <sys/thread.h>
+#endif
+
 /*
  * sound.c - the game's sound effects, played through SDL.
  *
@@ -215,11 +220,46 @@ static void mix(int16_t *out, int frames, int cd)
 static void callback(void *user, Uint8 *stream, int len)
 {
     (void)user;
+
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST75_AUDIO_PRIORITY */
+    static SDL_threadID ps75_audio_thread;
+
+    const SDL_threadID current_thread = SDL_ThreadID();
+
+    if (ps75_audio_thread != current_thread) {
+
+        ps75_audio_thread = current_thread;
+
+        (void)SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+
+        /* PS3_TEST77_NATIVE_PRIORITY */
+
+        sys_ppu_thread_t tid;
+        sysThreadGetId(&tid);
+
+        int before = -1;
+
+        int get_rc =
+            sysThreadGetPriority(tid, &before);
+
+        if (get_rc == 0 && before > 500)
+            (void)sysThreadSetPriority(tid, 500);
+    }
+#endif
+
+
+
+
+
     static int16_t half[4096 * 2], last[2];
     int16_t *out = (int16_t *)stream;
     int frames = len / 8;
     if (frames > 4096) frames = 4096;
     mix(half, frames, 0);
+
+
+
     for (int i = 0; i < frames; i++) {
         const int l = half[2 * i], r = half[2 * i + 1];
         float o[4] = { (float)((last[0] + l) / 2), (float)((last[1] + r) / 2), (float)l, (float)r };
@@ -228,6 +268,9 @@ static void callback(void *user, Uint8 *stream, int len)
         for (int k = 0; k < 4; k++) out[4 * i + k] = (int16_t)(o[k] > 32767.0f ? 32767 : o[k] < -32768.0f ? -32768 : (int)o[k]);
         last[0] = (int16_t)l; last[1] = (int16_t)r;
     }
+
+
+
 }
 
 static void lock(void)   { if (g_open) SDL_LockAudio(); }
@@ -275,7 +318,14 @@ int snd_init(const char *sound_dir, const char *list_file)
     SDL_AudioSpec want;
     memset(&want, 0, sizeof want);
     want.freq = RATE_OUT * 2;               /* see callback() */
-    want.samples = 1024;                    /* (the PC's 512 at 22050 before: the same time) */
+    
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST49_AUDIO_BUFFER */
+    want.samples = 2048; /* PS3_TEST76 */
+#else
+    want.samples = 1024;
+#endif
+                    /* (the PC's 512 at 22050 before: the same time) */
     want.format = AUDIO_S16SYS;
     want.channels = 2;
     want.callback = callback;

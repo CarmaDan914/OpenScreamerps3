@@ -42,5 +42,11 @@ const char *controls_key_name(int i);
 /* the game controller as the six controls held (accelerate, brake, left, right, gear up, gear
    down -- as controls_read takes them); 0 if there is none */
 int controls_pad(int sw[6]);
+#ifdef OPENSCREAMER_PS3
+int controls_menu_pad(int sw[6]);
+int controls_menu_pad2(int sw[6]);
+void controls_read2(controls_state *out);
+void controls_split_menu(int on);
+#endif
 
 #endif

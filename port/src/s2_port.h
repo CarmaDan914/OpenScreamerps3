@@ -21,6 +21,9 @@ void s2_controls(int accelerate, int brake, int left, int right, int gear_up, in
 /* the player's controls as controls.c has them: accelerate and brake 0..1, the steering -1 full right
    .. 1 full left (a stick's through the game's own curve when a controller is there) */
 void s2_controls_pad(float throttle, float brake, float steer, int gear_up, int gear_down);
+#ifdef OPENSCREAMER_PS3
+void s2_controls_pad2(float throttle, float brake, float steer, int gear_up, int gear_down);
+#endif
 /* the MiSTer core's Cheats page: its triggers selected since the last asking (bit 0 = the first),
    0 elsewhere (main.c) */
 int  s2_osd_triggers(void);
@@ -68,6 +71,9 @@ typedef struct {
     int   fade_near, fade_far;               /* the night's / fog's distances for this view (0x11373c, 0x113738, made positive) */
 } s2_camera_state;
 void s2_camera(s2_camera_state *c);
+#ifdef OPENSCREAMER_PS3
+void s2_camera2(s2_camera_state *c);
+#endif
 void s2_mirror_set(int on);               /* the mirror on or off (0x11f0c4) */
 int  s2_mirror(s2_camera_state *c);        /* the mirror's camera after the last frame, or 0 when there is none to draw */
 extern int s2_laps;                          /* how many laps a race is (0x130d48); before s2_race_start */
@@ -91,6 +97,9 @@ typedef struct {
     int   team[4]; float ahead[4];           /* every car: its team, and how far the player is ahead of it / 200000, -1 .. 1 */
 } s2_hud_state;
 void s2_hud(s2_hud_state *h);
+#ifdef OPENSCREAMER_PS3
+void s2_combat_hud(int player, s2_hud_state *h);
+#endif
 void s2_put(int i, int x, int y, float heading);
 void s2_throw(int i, int height, float speed, float step);
 void s2_dump(const char *path);
@@ -160,13 +169,25 @@ void s2m_fonts(void);
 void s2m_picture(int x, int y, int w, int h, const uint8_t *px);
 int  s2m_text(int x, int y, const char *str, int font, int colour, int space);
 int  s2m_text_wide(const char *str, int font, int space);
+int  s2m_font_height(int font);                          /* native font rows (H or L set) */
 void s2m_sprite(int x, int y, int n);
 void s2m_dark(int x, int y, int w, int h);
 void s2m_clear(uint8_t idx);
+#ifdef OPENSCREAMER_PS3
+void s2m_split_view(int player);
+void s2m_cache_main_room(int enabled);
+void s2m_rsx_fade(float k, int r, int g, int b);
+void s2m_split_input(int on);
+#endif
 void s2m_materials(const char *cont, const char *name, int flags);
 void s2m_clip(int text, int x0, int y0, int x1, int y1);
 void s2m_blend(const int smoke[3], const int dust[3]);       /* 0x504f2 */
 int  controls_pad(int sw[6]);                                /* controls.c: the game controller as the six controls */    /* 0x50d6c (sprites) / 0x50fb9 (text) */
+#ifdef OPENSCREAMER_PS3
+int controls_menu_pad(int sw[6]);
+int controls_menu_pad2(int sw[6]);
+void controls_split_menu(int on);
+#endif
 void s2m_materials_go(const char *cont, const char *name);   /* 0x50165: a library let go */
 void s2m_materials_all_go(void);                             /* 0x50247: all of them */
 void s2m_draw(const s2m_item *it, int n, const s2m_cam *cm, int room);

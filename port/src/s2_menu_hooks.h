@@ -83,7 +83,8 @@ static void FUN_000ae662(uint32_t code) { s2_menu_exit_code = (int)code; if (s2_
 static uint32_t FUN_000b6e7e(uint32_t s) { return (uint32_t)strlen((const char *)MP(s)); }
 #define HOOK_b3d04                     /* free */
 #define S2M_FIRST(a, ...) (a)
-#define FUN_000b3d04(...) (s2m_free((uint32_t)(S2M_FIRST(__VA_ARGS__ __VA_OPT__(,) 0))), 0ull)   /* (one call has lost its argument: nothing) */
+#define S2M_PS3_FIRST(dummy, a, ...) (a)
+#define FUN_000b3d04(...) (s2m_free((uint32_t)(S2M_PS3_FIRST(0, ##__VA_ARGS__, 0))), 0ull)   /* (one call has lost its argument: nothing) */
 #define HOOK_b3c09                     /* (already the race's: see s2_hooks.c) */
 
 /* sprintf (0x4eaed: the buffer, the format, as many more as it wants; tools/s2_sigs.txt): the
@@ -276,8 +277,19 @@ static int FUN_00051020(uint32_t rec, uint32_t w, uint32_t h, uint32_t text, int
     if (!s2m_fonts_ok) { s2m_fonts(); s2m_fonts_ok = 1; }
     const int wide = s2m_text_wide((const char *)MP(text), font, space);
     if (w) I32(w) = wide;
-    if (h) I32(h) = 8;
+    if (h) I32(h) = s2m_font_height(font);
     return wide;
+}
+/* The settings and setup lists use font 3's line height, with font 2
+   for the unselected lines. Return layout units (320 x 200). */
+static int s2m_line_height(void)
+{
+    if (!s2m_fonts_ok) { s2m_fonts(); s2m_fonts_ok = 1; }
+    int rows = s2m_font_height(3);
+    const int normal = s2m_font_height(2);
+    if (normal > rows) rows = normal;
+    const int scale = s2_screen_hi() ? 2 : 1;
+    return (rows + scale - 1) / scale;
 }
 #define HOOK_50c0a                     /* a sprite: the record, x, y, which, (0) */
 static int FUN_00050c0a(uint32_t rec, int x, int y, int n, int flag) { (void)rec; (void)flag; if (!s2m_fonts_ok) { s2m_fonts(); s2m_fonts_ok = 1; } s2m_base(MP(0x1338cc)); s2m_sprite(x, y, n); return 0; }
@@ -311,12 +323,27 @@ static void FUN_000512f1(float f, int r, int g, int b)
     for (int i = 0; i < 768; i++)
         out[i] = (uint8_t)(int)((float)to[i % 3] + (float)((int)U8(0x1338cc + (uint32_t)i) - to[i % 3]) * k);
     s2m_palette(out);
+#ifdef OPENSCREAMER_PS3
+    s2m_rsx_fade(k, r, g, b);
+#endif
 }
 #define HOOK_7f504                     /* the far plane: the port's own */
 #define FUN_0007f504(...) 0
 #define HOOK_7e8b4                     /* the camera from now on: its record */
 static uint32_t s2m_camera;
-static uint32_t FUN_0007e8b4(uint32_t rec, uint32_t r1) { (void)r1; s2m_camera = rec; return rec; }
+
+#ifdef OPENSCREAMER_PS3
+__attribute__((noinline))
+#endif
+static uint32_t FUN_0007e8b4(uint32_t rec, uint32_t r1)
+{
+    (void)r1;
+
+
+    s2m_camera = rec;
+    return rec;
+}
+
 /* the engine's list drawn (0x753a0, 0x753e8): every object in it that is shown, with its
    name and container, its place and turn (its record: +8 x, +0xc y, +0x10 z, +0x14.. three
    angles, +0x20 how far through its frames) */
@@ -377,10 +404,51 @@ static uint64_t FUN_0007f5a2(uint32_t r0, uint32_t r1) { if (!s2m_show() && s2_i
    brake and the shoulders are the race's, and with Menu OK on the brake's button the menu
    went back instead (Danik, 2026-10-17: "select with Mister_OK, not have to use gas") */
 static uint32_t s2m_pad_bits;
+#ifdef OPENSCREAMER_PS3
+static uint32_t ps106_pad2_bits;
+static int ps106_split_active;
+static void ps106_split_mode(int on)
+{
+    ps106_split_active = !!on;
+    ps106_pad2_bits = 0;
+    s2m_split_input(on);
+}
+/* Only write on a connection change, not every frame. */
+static void ps106_pad_status(int first, int second)
+{
+    (void)first; (void)second;
+}
+#endif
 static void s2m_pad(void)
 {
     int sw[6];
+#ifdef OPENSCREAMER_PS3
+    const int have_first = controls_menu_pad(sw);
+    if (ps106_split_active) {
+        int sw2[6];
+        const int have_second = controls_menu_pad2(sw2);
+        ps106_pad2_bits = 0;
+        if (have_second)
+            for (int k = 0; k < 6; ++k)
+                if (sw2[k]) ps106_pad2_bits |= 1u << k;
+        ps106_pad_status(have_first, have_second);
+    }
+    if (!have_first) { I32(0x11f298) = 0; s2m_pad_bits = 0; return; }
+#else
     if (!controls_pad(sw)) { I32(0x11f298) = 0; s2m_pad_bits = 0; return; }
+#endif
+    
+#ifdef OPENSCREAMER_PS3
+    /* PS3_TEST73_PAD_TABLE */
+    static int ps73_initialized;
+
+    if (!ps73_initialized) {
+
+        I32(0x11f298) = 0;
+        ps73_initialized = 1;
+    }
+#endif
+
     if (!I32(0x11f298))
         for (uint32_t k = 0; k < 6; k++) {
             const int entry[7] = { 1, 0, 0, 0, 0, 0, 1 << k };
@@ -389,6 +457,9 @@ static void s2m_pad(void)
     I32(0x11f298) = 1;
     s2m_pad_bits = 0;
     for (int k = 0; k < 6; k++) if (sw[k]) s2m_pad_bits |= 1u << k;
+
+
+
     if (getenv("OS_S2MPAD") && s2_in_menu) {         /* a test: OS_S2MPAD="frame:bits,..." -- from that picture of the menu on */
         int at, bits, first = 1;                      /* (s2m_show's, as OS_S2MSHOT counts) the controls held as OS_PADTEST6's bits; */
         for (const char *p = getenv("OS_S2MPAD"); p && sscanf(p, "%d:%d", &at, &bits) == 2; p = strchr(p, ','), p = p ? p + 1 : NULL) {
@@ -431,7 +502,12 @@ static void s2m_osd_cheats(void)
     }
 }
 #define HOOK_4cca5                     /* the keys down, copied for the frame to 0x100002 + scancode (and the controller) */
-static uint64_t FUN_0004cca5(uint32_t r0, uint32_t r1) { const uint8_t *k = s2m_keys(); for (int i = 0; i < 128; i++) U8(0x100002 + (uint32_t)i) = k[i]; s2m_pad(); s2m_osd_cheats(); (void)r1; return r0; }
+static uint64_t FUN_0004cca5(uint32_t r0, uint32_t r1) {
+
+ const uint8_t *k = s2m_keys(); for (int i = 0; i < 128; i++) U8(0x100002 + (uint32_t)i) = k[i]; s2m_pad(); s2m_osd_cheats();
+
+
+ (void)r1; return r0; }
 /* the frame's step (0x4adf8): the time since the last, eased as the race's (S2-5l).  The game
    takes no step under 1/50 s -- no PC of its day drew faster -- and its easing tables have rows
    for 1 to 50 frames a second (0x315a4: row r = (0.5 + i * 0.005) ^ (50 / r)).  The port draws
@@ -441,12 +517,17 @@ static uint64_t FUN_0004cca5(uint32_t r0, uint32_t r1) { const uint8_t *k = s2m_
 static uint32_t s2m_ease_row;
 static void FUN_0004adf8(void)
 {
+
+
     const float d = s2m_elapsed();
     F32(0x133354) = d;
     F32(0x133350) = (F32(0x133350) * 9.0f + d) / 10.0f;
     if (F32(0x133350) >= 0.2f) F32(0x133350) = 0.2f;
     if (F32(0x133350) <= 0.001f) F32(0x133350) = 0.001f;
     I32(0x4ce0a) = s2m_hundredths();
+
+
+
     s2m_list_clear();
     if (F32(0x133350) < 0.02f) {
         if (!s2m_ease_row) s2m_ease_row = s2m_alloc(400);

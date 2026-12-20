@@ -20,6 +20,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <errno.h>
 
 #include "s2_mem.h"
 #ifdef S2_REFERENCE
@@ -28,6 +29,8 @@
 #include "s2_port.h"
 #include "port.h"
 #include "sound.h"
+
+
 
 uint8_t  s2_mem[S2_SIZE];
 static struct { uint32_t page; uint8_t bytes[0x1000]; } s2_code[32];
@@ -348,7 +351,8 @@ static int FUN_00037e06(uint32_t to, uint32_t r1, uint32_t r2, uint32_t r3, floa
 #define HOOK_31c8c
 #define FUN_00031c8c(...) 0
 #define HOOK_4a455                   /* the replay's recorder (0x4a455): written down, or read back */
-#define FUN_0004a455(...) ((U8(0x11f0a8) & 4) ? (I32(0x1330b8) ? FUN_0004a488() : FUN_0004a59a()) : (void)0)
+/* PS3_TEST96: 0x11f0a8 is a native-endian DWORD, not its first byte. */
+#define FUN_0004a455(...) ((U32(0x11f0a8) & 4u) ? (I32(0x1330b8) ? FUN_0004a488() : I32(0x1330d0) ? FUN_0004a59a() : (void)0) : (void)0)
 #define HOOK_4c0cf
 #define HOOK_4c15f
 #define HOOK_aea54
@@ -494,6 +498,17 @@ static uint64_t s2_nearest(int walls)
 static struct { int nblock; char name[S2_BLOCKS][16]; } s2_object[S2_OBJECTS];
 static int s2_nobject;
 
+
+/* PS3_TEST44_OBJECT_ENDIAN */
+
+static uint32_t s2_object_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
 static int s2_object_load(const char *file)
 {
     FILE *f = os_fopen(file, "rb");
@@ -501,7 +516,7 @@ static int s2_object_load(const char *file)
     if (!f || s2_nobject >= S2_OBJECTS) { if (f) fclose(f); fprintf(stderr, "screamer 2: no %s\n", file); return -1; }
     const long len = (long)fread(b, 1, sizeof b, f);
     fclose(f);
-    const int k = s2_nobject++, n = len > 0x1c ? *(int32_t *)(b + 0x14) : 0;
+    const int k = s2_nobject++, n = len > 0x1c ? (int32_t)s2_object_le32(b + 0x14) : 0;
     /* the object as the engine has it listed: 0x40 bytes (where it is and how it is turned:
        the car's routine 0x16878 writes them there every frame), then its blocks' records */
     const uint32_t object = s2_alloc(0x40 + S2_BLOCKS * 0x20), blocks = object + 0x40;
@@ -509,13 +524,24 @@ static int s2_object_load(const char *file)
     U32(0x11da24 + (uint32_t)k * 0x1c) = blocks;
     s2_object[k].nblock = 0;
     for (int i = 0; i < n && i < S2_BLOCKS; i++) {
-        const long at = *(int32_t *)(b + 0x18 + 4 * i);
-        if (at <= 0 || at + 0x78 > len) break;
-        const long rec = *(int32_t *)(b + at + 0x0c);
+        const long at = (int32_t)s2_object_le32(b + 0x18 + 4 * i);
+        if (at <= 0 || at > len - 0x78) break;
+        const long rec = (int32_t)s2_object_le32(b + at + 0x0c);
         memcpy(s2_object[k].name[i], b + at + 0x68, 15);
-        if (rec > 0 && rec + 0x1c <= len) memcpy(MP(blocks + (uint32_t)i * 0x20 + 0x14), b + rec + 0x10, 12);
+
+        if (rec > 0 && rec <= len - 0x1c) {
+            for (unsigned axis = 0; axis < 3; axis++) {
+                U32(blocks + (uint32_t)i * 0x20
+                    + 0x14 + axis * 4) =
+                    s2_object_le32(
+                        b + rec + 0x10 + axis * 4);
+            }
+        }
+
         s2_object[k].nblock = i + 1;
     }
+
+
     return k;
 }
 
@@ -758,6 +784,9 @@ static int s2m_unkeep(void)
    its loop does as it ends, so that what was won is kept as it is when the game is quit */
 static int s2_menu_left(void)
 {
+#ifdef OPENSCREAMER_PS3
+    ps106_split_mode(0);
+#endif
     s2_in_menu = 0;
     snd_close();                                         /* (the menu's sounds: the next part opens its own) */
     if (s2m_window_gone) {
@@ -773,7 +802,10 @@ int s2_menu_run(void)
     char path[512];
     if (s2m_unkeep()) {                                  /* (back from the menu's race: its loop goes on after it) */
         s2_sp = STACK_AT;
-        s2_in_menu = 1; s2_menu_exit_code = 0; s2m_resume = (U32(0x130d10) & 0x80) ? 2 : I32(0x1324dc) < 0 ? 3 : 1;   /* (2: after the attract race, 3: after a replay) */
+        s2_in_menu = 1; s2_menu_exit_code = 0; s2m_resume = (U32(0x130d10) & 0x80) ? 2 : I32(0x1324dc) < 0 ? 3 : 1;
+
+
+   /* (2: after the attract race, 3: after a replay) */
         s2m_objects_clear();
         s2_master = I32(0x130d58);                       /* (the sounds' volume as the race's end leaves it: 0x31495) */
         S2_FPU_IN;                                       /* (set before the jump's place: the game's exit, 0xae662, comes back past it) */
@@ -782,7 +814,7 @@ int s2_menu_run(void)
         return s2_menu_left();
     }
     if (!s2_reset()) return 0;
-#ifdef S2_REFERENCE
+    #ifdef S2_REFERENCE
     snprintf(path, sizeof path, "%s/STARTL.EXE", os_data_dir());
     if (!s2_exe_load(os_path(path))) {
         snprintf(path, sizeof path, "%s/startl.exe", os_data_dir());
@@ -875,37 +907,64 @@ typedef struct { int n; float t[S2_PATH_KEYS], v[S2_PATH_KEYS], out[S2_PATH_KEYS
 static struct { int ok; s2_channel c[3]; } s2_path[S2_PATHS];
 static int s2_nanim;
 
+/* PS3_TEST108_ANIM_PTH_ENDIAN: PTH fields are DOS little-endian,
+   including the key counts AND the IEEE-754 values/slopes. */
+static float s2_pth_float(const uint8_t *p)
+{
+    const uint32_t bits = s2_object_le32(p);
+    float v;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+static int s2_path_valid(int n)
+{
+    return n >= 0 && n < S2_PATHS && s2_path[n].ok;
+}
+
 static void s2_paths_load(const char *file)
 {
     FILE *f = os_fopen(file, "rb");
-    uint8_t head[100], ch[0x30], key[0x2c];
-    int32_t count;
+    uint8_t head[100], ch[0x30], key[0x2c], count[4];
     memset(s2_path, 0, sizeof s2_path);
-    if (!f) return;
-    if (fread(&count, 4, 1, f) == 1)
-        while (fread(head, 1, 100, f) == 100) {
+    if (f && fread(count, 1, sizeof count, f) == sizeof count) {
+        /* Like the menu PTH loader, consume complete records up to EOF. */
+        while (fread(head, 1, sizeof head, f) == sizeof head) {
             const int c = head[11];
             const int at = c >= '0' && c <= '9' ? c - '1' : c >= 'a' && c <= 'z' ? c - 0x58 : c - 0x38;
-            int bad = 0;
+            s2_channel channels[3] = {0};
+            int bad = 0, valid = 1, total = 0;
             for (int k = 0; k < 3 && !bad; k++) {
-                s2_channel tmp;
-                if (fread(ch, 1, 0x30, f) != 0x30) { bad = 1; break; }
-                int32_t n; memcpy(&n, ch + 0x1c, 4);
-                tmp.n = 0;
-                for (int i = 0; i < n && !bad; i++) {
-                    if (fread(key, 1, 0x2c, f) != 0x2c) { bad = 1; break; }
-                    if (tmp.n < S2_PATH_KEYS) {
-                        memcpy(&tmp.t[tmp.n], key + 8, 4); memcpy(&tmp.v[tmp.n], key + 0xc, 4);
-                        memcpy(&tmp.out[tmp.n], key + 0x10, 4); memcpy(&tmp.in[tmp.n], key + 0x14, 4);
-                        tmp.n++;
+                s2_channel *tmp = &channels[k];
+                if (fread(ch, 1, sizeof ch, f) != sizeof ch) { bad = 1; break; }
+                const uint32_t n = s2_object_le32(ch + 0x1c);
+                /* Same sanity bound as the menu's PTH reader. */
+                if (n > 4096u) { bad = 1; break; }
+                for (uint32_t i = 0; i < n; i++) {
+                    if (fread(key, 1, sizeof key, f) != sizeof key) { bad = 1; break; }
+                    if (tmp->n < S2_PATH_KEYS) {
+                        const int j = tmp->n++;
+                        tmp->t[j] = s2_pth_float(key + 8);
+                        tmp->v[j] = s2_pth_float(key + 0xc);
+                        tmp->out[j] = s2_pth_float(key + 0x10);
+                        tmp->in[j] = s2_pth_float(key + 0x14);
+                        if (!isfinite(tmp->t[j]) || !isfinite(tmp->v[j]) ||
+                            !isfinite(tmp->out[j]) || !isfinite(tmp->in[j]))
+                            valid = 0;
                     }
                 }
-                if (!bad && at >= 0 && at < S2_PATHS) s2_path[at].c[k] = tmp;
+                total += tmp->n;
             }
-            if (bad) break;
-            if (at >= 0 && at < S2_PATHS) s2_path[at].ok = 1;
+            if (bad) {
+                break;
+            }
+            if (at >= 0 && at < S2_PATHS && valid && total) {
+                memcpy(s2_path[at].c, channels, sizeof channels);
+                s2_path[at].ok = 1;
+            }
         }
-    fclose(f);
+    }
+    if (f) fclose(f);
 }
 
 /* 0x126ad: a channel's value and its rate of change at s */
@@ -919,7 +978,9 @@ static void s2_channel_at(const s2_channel *c, float s, float *value, float *rat
     int q = 1;
     while (q < c->n - 1 && c->t[q] <= s) q++;
     const int p = q - 1;
-    const float dt = c->t[q] - c->t[p], u = (s - c->t[p]) / dt, h = (float)((double)dt * 0.333333333);
+    const float dt = c->t[q] - c->t[p];
+    if (dt <= 0.0f) { *value = c->v[p]; return; }
+    const float u = (s - c->t[p]) / dt, h = (float)((double)dt * 0.333333333);
     const float b1 = c->out[p] * h + c->v[p], b2 = c->v[q] - c->in[q] * h;
     const float a3 = (b1 * 3.0f + (c->v[q] - b2 * 3.0f)) - c->v[p], a2 = c->v[p] * 3.0f + (b2 * 3.0f - b1 * 6.0f), a1 = b1 * 3.0f - c->v[p] * 3.0f;
     *value = ((a3 * u + a2) * u + a1) * u + c->v[p];
@@ -930,7 +991,7 @@ static void s2_channel_at(const s2_channel *c, float s, float *value, float *rat
 static void s2_path_at(int n, float part, float place[3], float way[3])
 {
     place[0] = place[1] = place[2] = 0.0f; way[0] = way[1] = way[2] = 0.0f;
-    if (n < 0 || n >= S2_PATHS || !s2_path[n].ok) return;
+    if (!s2_path_valid(n)) return;
     part = part < 0.0f ? 0.0f : part > 1.0f ? 1.0f : part;
     for (int k = 0; k < 3; k++) s2_channel_at(&s2_path[n].c[k], part, &place[k], &way[k]);
     const float len = (float)sqrt((double)(way[2] * way[2] + way[0] * way[0] + way[1] * way[1]));
@@ -963,6 +1024,7 @@ static void s2_anims_start(int track)
         }
         I32(r + 0x40) = 0;                 /* (the port's: shown) */
         I32(r + 0x48) = 0;
+        F32(r + 0x3c) = F32(r + 0x44) = 0.0f;
     }
 }
 
@@ -975,6 +1037,12 @@ static void s2_anims_step(void)
     for (uint32_t i = 0; i < (uint32_t)s2_nanim; i++) {
         const uint32_t r = 0x126d5c + i * 0x4c;
         const int flags = I32(r + 0x18), own = U8(r) != '@';
+        if (!s2_path_valid(I32(r + 0x1c))) {
+            I32(r + 0x40) = 0;
+            if (I32(r + 0x48)) FUN_000aee98(0, 7 + (int)i);
+            I32(r + 0x48) = 0;
+            continue;
+        }
         int dx = abs(I32(me + 0x4d8) - I32(r + 0x30)), dy = abs(I32(me + 0x4e0) - I32(r + 0x38));
         if (getenv("OS_S2ANIMALL")) dx = dy = 0;      /* a test: every object as if the car were by it */
         int shown = 0;
@@ -998,7 +1066,9 @@ static void s2_anims_step(void)
                     /* which way it faces (the game puts these in the object, +0x18 and +0x14, in
                        2048ths of a turn): round, from the path's direction on the ground; then up
                        or down, from its climb against what is left along the ground */
-                    {
+                    /* At a stationary key the tangent may vanish. Keep the
+                       previous orientation instead of inventing a 90 degree climb. */
+                    if (way[0] != 0.0f || way[1] != 0.0f || way[2] != 0.0f) {
                         float turn = fabsf(way[1]) == 0.0f ? 1.5707964f : (float)atan(fabs((double)way[0] / (double)way[1]));
                         if (0.0f < way[1]) turn = 3.14159274f - turn;
                         if (way[0] < 0.0f) turn = 6.28318548f - turn;
@@ -1052,6 +1122,39 @@ int s2_anims(s2_anim *out, int max)
 /* the cars' line: MAPnOPP.SPL into the block as the game keeps it (0x321a4) -- a table of
    0x24-byte entries (+0 the nodes, +0x1c how many, +0x20 the first) at the address in
    0x127350, their number in 0x127354 -- and each walked once (0x309b0) */
+
+/* PS3_TEST36_SPL_ENDIAN */
+
+static int s2_spl_read_header(FILE *f, int32_t hdr[2])
+{
+    if (fread(hdr, 4, 2, f) != 2)
+        return 0;
+
+#ifdef OPENSCREAMER_PS3
+    hdr[0] = (int32_t)__builtin_bswap32((uint32_t)hdr[0]);
+    hdr[1] = (int32_t)__builtin_bswap32((uint32_t)hdr[1]);
+
+#endif
+
+    return 1;
+}
+
+static void s2_spl_convert_nodes(uint32_t nodes, int count)
+{
+#ifdef OPENSCREAMER_PS3
+    for (int i = 0; i < count; i++) {
+        for (uint32_t off = 0; off < 0x38; off += 4) {
+            uint32_t addr = nodes + (uint32_t)i * 0x38 + off;
+            U32(addr) = __builtin_bswap32(U32(addr));
+        }
+    }
+
+#else
+    (void)nodes;
+    (void)count;
+#endif
+}
+
 static void s2_line_load(const char *file)
 {
     FILE *f = os_fopen(file, "rb");
@@ -1059,9 +1162,10 @@ static void s2_line_load(const char *file)
     const uint32_t table = s2_alloc(16 * 0x24);
     int n = 0;
     U32(0x127350) = table;
-    while (f && n < 16 && fread(hdr, 4, 2, f) == 2 && hdr[0] > 0 && hdr[0] < 1024) {
+    while (f && n < 16 && s2_spl_read_header(f, hdr) && hdr[0] > 0 && hdr[0] < 1024) {
         const uint32_t nodes = s2_alloc((uint32_t)hdr[0] * 0x38);
         if (!nodes || fread(MP(nodes), 0x38, (size_t)hdr[0], f) != (size_t)hdr[0]) break;
+        s2_spl_convert_nodes(nodes, hdr[0]);
         U32(table + (uint32_t)n * 0x24) = nodes;
         I32(table + (uint32_t)n * 0x24 + 0x1c) = hdr[0];
         I32(table + (uint32_t)n * 0x24 + 0x20) = hdr[1];
@@ -1069,6 +1173,7 @@ static void s2_line_load(const char *file)
     }
     if (f) fclose(f);
     I32(0x127354) = n;
+
     for (int i = 0; i < n; i++) FUN_000309b0((int)(table + (uint32_t)i * 0x24));
 }
 
@@ -1292,20 +1397,30 @@ void s2_replay_from_file(void)
 void s2_replay_keep(void)
 {
     s2_replay_t *k = s2_replay_kept();
-    if (!k || (U32(0x130d10) & 0x100) || !I32(0x1330d0) || !I32(0x1330b4)) return;
-    k->count = I32(0x1330cc) < S2_REPLAY_MAX ? I32(0x1330cc) : S2_REPLAY_MAX;
+    if (!k || (U32(0x130d10) & 0x100) || !I32(0x1330b4)) return;
+    const int count = I32(0x1330cc);
+    const uint32_t rec = U32((U32(0x130d10) & 4) ? 0x1330b0 : 0x1330ac);
+    if (count <= 1 || !rec) { k->count = 0; return; }
+    k->count = count < S2_REPLAY_MAX ? count : S2_REPLAY_MAX;
     k->me = I32(0x11f0d0);
-    memcpy(k->rec, MP(U32(0x1330ac)), (size_t)k->count * 0x20u);
+    memcpy(k->rec, MP(rec), (size_t)k->count * 0x20u);
     s2_rpl_write("temp");
 }
 
 /* the end's screen offers REPLAY (0x4746a: the block there, and this race written down or a replay) */
 int s2_replay_offered(void)
 {
-    return I32(0x1330b4) && (I32(0x1330d0) || (U32(0x130d10) & 0x100)) && !(U32(0x130d10) & 0xfc & ~0x100u);
+    return I32(0x1330b4) &&
+        ((U32(0x130d10) & 0x100) ? I32(0x1330c8) > 1 : I32(0x1330cc) > 1) &&
+        !(U32(0x130d10) & 0xfcu);
 }
 /* the choice: the next race is the replay (1) or a new one (0) */
-void s2_replay_take(int on) { s2_replay_t *k = s2_replay_kept(); if (k) k->play = on; }
+void s2_replay_take(int on)
+{
+    s2_replay_t *k = s2_replay_kept();
+    if (k && on && !(U32(0x130d10) & 0x100) && k->count <= 1) s2_replay_keep();
+    if (k) k->play = on && k->count > 1;
+}
 int s2_replaying(void) { return (U32(0x130d10) & 0x100) != 0; }
 
 /* the replay's band (0x45882 -> 0x463c0, while the player's car runs): the team of the car
@@ -1555,7 +1670,14 @@ static void s2_ease_tables(void)
 }
 
 /* the player's car has done its laps (car +0x4c bit 0: 0x2d7c0 then takes ESC as nothing) */
-int s2_player_done(void) { return U8(CAR(s2_me) + 0x4c) & 1; }
+int s2_player_done(void)
+{
+#ifdef OPENSCREAMER_PS3
+    if ((U32(0x130d10) & 0x40) && I32(0x130c48) == 2)
+        return (U8(CAR(0) + 0x4c) & U8(CAR(1) + 0x4c) & 1);
+#endif
+    return U8(CAR(s2_me) + 0x4c) & 1;
+}
 /* the effects while the race's pause screen is up (0x49f8e): eased to nothing at 32767 a second,
    and back at once to the effects' volume (0x130d58) as it is left */
 void s2_sound_pause(float dt, int on)
@@ -1616,9 +1738,10 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
         snprintf(file, sizeof file, "build/dec/MAP%d/MAP%dDIR.SPL", track, track);
         f = os_fopen(file, "rb");
         U32(0x12734c) = 0; I32(0x133080) = 0; F32(0x133090) = 0.0f;
-        if (f && fread(hdr, 4, 2, f) == 2 && hdr[0] > 0 && hdr[0] < 1024) {
+        if (f && s2_spl_read_header(f, hdr) && hdr[0] > 0 && hdr[0] < 1024) {
             const uint32_t entry = s2_alloc(0x24), nodes = s2_alloc((uint32_t)hdr[0] * 0x38);
             if (entry && nodes && fread(MP(nodes), 0x38, (size_t)hdr[0], f) == (size_t)hdr[0]) {
+                s2_spl_convert_nodes(nodes, hdr[0]);
                 U32(entry) = nodes; I32(entry + 0x1c) = hdr[0]; I32(entry + 0x20) = hdr[1];
                 U32(0x12734c) = entry;
             }
@@ -1761,6 +1884,14 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
        car it follows (+0xadc), its flags (+0xae0 = 9), the view (+0xae4) */
     I32(CAMERA + 0x2c) = I32(CAMERA + 0x20) = I32(CAMERA + 0x28) = I32(CAMERA + 0x24) = -1;
     U32(CAMERA + 0xadc) = CAR(s2_me); I32(CAMERA + 0xae0) = 9;
+#ifdef OPENSCREAMER_PS3
+    if ((U32(0x130d10) & 0x40) && ncars == 2) {
+        const uint32_t c2 = U32(0x1192f8);
+        I32(c2 + 0x2c) = I32(c2 + 0x20) = I32(c2 + 0x28) = I32(c2 + 0x24) = -1;
+        U32(c2 + 0xadc) = CAR(1); I32(c2 + 0xae0) = 9;
+        FUN_00012d31((int)c2, 3);
+    }
+#endif
     /* the third is the mirror's (0x2b873 draws [0x1192fc] when 0x11f0c4 is set): the same
        car, view 5 */
     {
@@ -1785,6 +1916,13 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
         int sw[6];
         if (controls_pad(sw)) I32(KEYS(s2_me) + 2 * 0x1c + 8) = 0;
     }
+#ifdef OPENSCREAMER_PS3
+    if ((U32(0x130d10) & 0x40) && ncars == 2) {
+        memcpy(MP(KEYS(1)), MP(KEYS(0)), 0xc0);
+        I32(KEYS(1) + 2 * 0x1c + 8) = 0;
+        memset(MP(KEYS(1) + 0xa8), 0, 0x18);
+    }
+#endif
     F32(0x133350) = F32(0x133354) = 0.02f;
     {
         S2_FPU_IN;
@@ -1824,9 +1962,10 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
         I32(0x12465c) = 0; U32(0x124658) = 0; I32(0x126d4c) = 0;
         snprintf(file, sizeof file, "build/dec/MAP%d/MAP%dOST.SPL", track, track);
         f = I32(0x124660) > 0 && !getenv("OS_NOPROPS") ? os_fopen(file, "rb") : NULL;
-        if (f && fread(hdr, 4, 2, f) == 2 && hdr[0] > 0 && hdr[0] <= 64) {
+        if (f && s2_spl_read_header(f, hdr) && hdr[0] > 0 && hdr[0] <= 64) {
             const uint32_t entry = s2_alloc(0x24), nodes = s2_alloc((uint32_t)hdr[0] * 0x38);
             if (entry && nodes && fread(MP(nodes), 0x38, (size_t)hdr[0], f) == (size_t)hdr[0]) {
+                s2_spl_convert_nodes(nodes, hdr[0]);
                 U32(entry) = nodes; I32(entry + 0x1c) = hdr[0]; I32(entry + 0x20) = hdr[1];
                 U32(0x124658) = entry; I32(0x12465c) = 1;
             }
@@ -1843,9 +1982,24 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
     {
         snprintf(file, sizeof file, "build/dec/MAP%d/CAMERAS%d.MCM", track, track);
         FILE *f = fopen(file, "rb");
-        int32_t n = 0;
-        if (f && fread(&n, 4, 1, f) == 1 && n > 0 && n <= 80 && fread(MP(CAMERA + 0x60), 0x20, (size_t)n, f) == (size_t)n)
-            I32(CAMERA + 0xa60) = n;
+        /* MCM is little endian, including the count, coordinates and
+           IEEE float words. Decode once into the native engine block. */
+        uint8_t raw[4];
+        int n = 0;
+        I32(CAMERA + 0xa60) = 0;
+        if (f && fread(raw, 1, 4, f) == 4) {
+            uint32_t count = s2_object_le32(raw);
+            if (count > 0 && count <= 80) {
+                for (uint32_t i = 0; i < count; i++) {
+                    uint8_t row[0x20];
+                    if (fread(row, 1, sizeof row, f) != sizeof row) break;
+                    for (uint32_t off = 0; off < sizeof row; off += 4)
+                        U32(CAMERA + 0x60 + i*0x20 + off) = s2_object_le32(row + off);
+                    n++;
+                }
+                if ((uint32_t)n == count) I32(CAMERA + 0xa60) = n;
+            }
+        }
         if (f) fclose(f);
     }
     /* the view a race starts in is the options' (0x128a68 -> 0x130d68; 0x2e1f3 takes 2, 3,
@@ -1853,6 +2007,13 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
        starts with the trackside cameras (0x2e1f3: view 1) */
     {
         const int v = I32(0x130d68);
+#ifdef OPENSCREAMER_PS3
+        if ((U32(0x130d10) & 0x40) && ncars == 2) {
+            /* The second camera may need the trackside shots after finishing. */
+            memcpy(MP(U32(0x1192f8) + 0x60), MP(CAMERA + 0x60), 0xa04);
+            s2_view(3);
+        } else
+#endif
         s2_view((U32(0x130d10) & 0x180) ? 1 : v == 3 || v == 4 || v == 6 ? v : 2);   /* (and the attract race's: view 1) */
     }
     return 1;
@@ -1865,6 +2026,10 @@ int s2_race_start(int track, int condition, int ncars, const int *team, const in
    in 0x132b4 is 2, 6, 4, 3. */
 void s2_view(int view)
 {
+#ifdef OPENSCREAMER_PS3
+    /* Until the split cockpit layout exists, both players use chase view. */
+    if ((U32(0x130d10) & 0x40) && I32(0x130c48) == 2 && !s2_player_done()) view = 3;
+#endif
     /* 0x12dff takes the view keys only while the camera's flag 2 is clear (0x201ee sets it,
        0xb, when the player's car has done its laps) and the game's flag 0x10 is */
     if (I32(CAMERA + 0x2c) != -1 && ((U8(CAMERA + 0xae0) & 2) || (U32(0x11f0a8) & 0x10))) return;
@@ -1881,6 +2046,30 @@ void s2_camera(s2_camera_state *c)
     c->rows = I32(CAMERA + 0x1c);
     c->fade_near = -I32(0x11373c); c->fade_far = -I32(0x113738);
 }
+
+#ifdef OPENSCREAMER_PS3
+void s2_camera2(s2_camera_state *c)
+{
+    const uint32_t at = U32(0x1192f8);
+    c->x = I32(at + 0x48); c->height = I32(at + 0x4c); c->y = I32(at + 0x50);
+    for (uint32_t k = 0; k < 3; k++) c->angle[k] = F32(at + 0x54 + 4*k);
+    c->view = I32(at + 0xae4); c->shot = I32(at + 0x24); c->rows = I32(at + 0x1c);
+    c->fade_near = -I32(0x11373c); c->fade_far = -I32(0x113738);
+}
+void s2_combat_hud(int player, s2_hud_state *h)
+{
+    const uint32_t me = CAR(player);
+    memset(h, 0, sizeof *h);
+    h->position = I32(me + 0xc30);
+    h->laps = I32(0x130d48);
+    h->lap = I32(me + 0x4ac) + 1 < h->laps ? I32(me + 0x4ac) + 1 : h->laps;
+    h->gear = I32(me + 0xc7c);
+    h->speed = F32(me + 0x500);
+    h->finished = U8(me + 0x4c) & 1;
+    h->this_lap = F32(me + 0xc3c); h->total = F32(me + 0xc38);
+    h->wrong_way = F32(me + 0x1f0) == -1.0f;
+}
+#endif
 
 int s2_level = 1;                           /* (an arcade race of the original's with its options as they start: 1) */
 int s2_laps = 3;
@@ -1940,21 +2129,34 @@ void s2_controls(int accelerate, int brake, int left, int right, int gear_up, in
    s2_race_start) the one word, the joystick's: + to the RIGHT (0x19409 turns the wheels by
    -(+0xb0) / 1024 of the lock, and its curve has the opposite sign to the keys'), through the
    game's curve; keys (1) left and right held or not */
+static void s2_controls_pad_for(int player, float throttle, float brake, float steer, int gear_up, int gear_down)
+{
+    const int axis = I32(KEYS(player) + 2 * 0x1c + 8) == 0;
+    I32(KEYS(player) + 0xa8) = throttle <= 0.0f ? 0 : throttle >= 1.0f ? 1023 : (int)(throttle * 1023.0f + 0.5f);
+    I32(KEYS(player) + 0xac) = brake <= 0.0f ? 0 : brake >= 1.0f ? 1023 : (int)(brake * 1023.0f + 0.5f);
+    if (axis) {
+        I32(KEYS(player) + 0xb0) = steer <= -1.0f ? 1023 : steer >= 1.0f ? -1023 : (int)(-steer * 1023.0f);
+        I32(KEYS(player) + 0xb4) = 0;
+    } else {
+        I32(KEYS(player) + 0xb0) = steer > 0.3f ? 1023 : 0;
+        I32(KEYS(player) + 0xb4) = steer < -0.3f ? 1023 : 0;
+    }
+    I32(KEYS(player) + 0xb8) = gear_up ? 1023 : 0;
+    I32(KEYS(player) + 0xbc) = gear_down ? 1023 : 0;
+
+}
+
 void s2_controls_pad(float throttle, float brake, float steer, int gear_up, int gear_down)
 {
-    const int axis = I32(KEYS(s2_me) + 2 * 0x1c + 8) == 0;
-    I32(KEYS(s2_me) + 0xa8) = throttle <= 0.0f ? 0 : throttle >= 1.0f ? 1023 : (int)(throttle * 1023.0f + 0.5f);
-    I32(KEYS(s2_me) + 0xac) = brake <= 0.0f ? 0 : brake >= 1.0f ? 1023 : (int)(brake * 1023.0f + 0.5f);
-    if (axis) {
-        I32(KEYS(s2_me) + 0xb0) = steer <= -1.0f ? 1023 : steer >= 1.0f ? -1023 : (int)(-steer * 1023.0f);
-        I32(KEYS(s2_me) + 0xb4) = 0;
-    } else {
-        I32(KEYS(s2_me) + 0xb0) = steer > 0.3f ? 1023 : 0;
-        I32(KEYS(s2_me) + 0xb4) = steer < -0.3f ? 1023 : 0;
-    }
-    I32(KEYS(s2_me) + 0xb8) = gear_up ? 1023 : 0;
-    I32(KEYS(s2_me) + 0xbc) = gear_down ? 1023 : 0;
+    s2_controls_pad_for(s2_me, throttle, brake, steer, gear_up, gear_down);
 }
+#ifdef OPENSCREAMER_PS3
+void s2_controls_pad2(float throttle, float brake, float steer, int gear_up, int gear_down)
+{
+    if ((U32(0x130d10) & 0x40) && I32(0x130c48) == 2)
+        s2_controls_pad_for(1, throttle, brake, steer, gear_up, gear_down);
+}
+#endif
 
 /* a test: car i put at (x, y), height 0, facing `heading`, as 0x2f519 leaves one on the grid */
 void s2_put(int i, int x, int y, float heading)
@@ -2118,26 +2320,40 @@ static void s2_bend(void)
     if (F32(0x133090) <= 0.0f) F32(0x133090) = 0.0f;
 }
 
+
+
 void s2_frame(float step)
 {
+
     S2_FPU_IN;
     F32(0x133350) = step; F32(0x133354) = s2_raw_step >= 0.0f ? s2_raw_step : step;
     /* the frame of the game's main loop (0x2b9b1): the race, the obstacles that are flying,
        the sparks, [the track's animations 0x2cee4: not yet], and every car near the
        player's against the obstacles */
-    if (!(U8(0x11f0a8) & 8)) {                            /* (8: a replay ended by ESC, 0x2d7c0 -- the race no longer run) */
-        if (U32(0x130d10) & 4) FUN_0002c132(); else FUN_0002baa4();
+    if (!(U32(0x11f0a8) & 8u)) {                            /* (8: a replay ended by ESC, 0x2d7c0 -- the race no longer run) */
+        if (U32(0x130d10) & 4) FUN_0002c132();
+        else FUN_0002baa4();
         FUN_0002c475();
         FUN_0002cc74();
         s2_anims_step();
     }
     for (int i = 0; i < I32(0x130c48); i++) {
         const uint32_t me = CAR(I32(0x11f0d0));
-        if (fabs((double)(I32(CAR(i) + 0x4dc) - I32(me + 0x4dc))) + fabs((double)(I32(CAR(i) + 0x4d8) - I32(me + 0x4d8))) < 20000.0) FUN_0002a639((int)CAR(i));
+        if (
+#ifdef OPENSCREAMER_PS3
+            (U32(0x130d10) & 0x40) ||
+#endif
+            fabs((double)(I32(CAR(i) + 0x4dc) - I32(me + 0x4dc))) + fabs((double)(I32(CAR(i) + 0x4d8) - I32(me + 0x4d8))) < 20000.0) FUN_0002a639((int)CAR(i));
     }
     FUN_00012dff((int)CAMERA, 1);                         /* (0x2b873: before each picture) */
+#ifdef OPENSCREAMER_PS3
+    if ((U32(0x130d10) & 0x40) && I32(0x130c48) == 2)
+        FUN_00012dff((int)U32(0x1192f8), 1);
+#endif
     if (I32(0x11f0c4)) { I32(U32(0x1192fc) + 0xae4) = 5; FUN_00012dff((int)U32(0x1192fc), 1); }   /* (and the mirror's) */
     S2_FPU_OUT;
+
+
     s2_bend();
     if (U32(0x130d10) & 8) {
         s2_kept *k = s2_keep();
@@ -2149,6 +2365,8 @@ void s2_frame(float step)
         if (!f) f = fopen(getenv("OS_S2TRACEFILE"), "wb");
         if (f) { fwrite(MP(CAR(0)), 1, 0xcc0u * (uint32_t)I32(0x130c48), f); fflush(f); }      /* (every car's) */
     }
+
+
 }
 
 /* a test (tools/s2emu.py): the whole block as it stands, then the random numbers' seed and

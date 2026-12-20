@@ -58,7 +58,11 @@ static int read_mmp(scene *sc, const char *path)
                     int32_t o = b2 + 12 * k;
                     if (o < 0 || o + 12 > len) break;
                     scene_dir *d = &sc->dir[sc->ndir++];
-                    memcpy(&d->angle, b + o, 4);
+                    /* PS3_TEST48_MMP_ENDIAN */
+                    {
+                        uint32_t angle_bits = (uint32_t)I32(o);
+                        memcpy(&d->angle, &angle_bits, 4);
+                    }
                     d->x = (float)I32(o + 4);
                     d->y = (float)I32(o + 8);
                     d->cell = y * 256 + x;
@@ -67,7 +71,11 @@ static int read_mmp(scene *sc, const char *path)
                     int32_t o = b3 + 28 * k;
                     if (o < 0 || o + 28 > len) break;
                     scene_wall *w = &sc->wall[sc->nwall++];
-                    memcpy(&w->angle, b + o, 4);
+                    /* PS3_TEST48_MMP_ENDIAN */
+                    {
+                        uint32_t angle_bits = (uint32_t)I32(o);
+                        memcpy(&w->angle, &angle_bits, 4);
+                    }
                     w->x  = (float)I32(o + 4);   w->y  = (float)I32(o + 8);
                     w->x1 = (float)I32(o + 12);  w->y1 = (float)I32(o + 16);
                     w->x2 = (float)I32(o + 20);  w->y2 = (float)I32(o + 24);

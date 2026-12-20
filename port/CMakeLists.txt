@@ -65,6 +65,18 @@ else()
   set(OS_COMPILED openscreamer)
 endif()
 
+# PS3: keep lightweight frame profiling out of normal gameplay builds.
+option(OPENSCREAMER_PS3_PROFILE "Write PS3 frame timing every 120 frames" OFF)
+if(OPENSCREAMER_PS3_PROFILE)
+  target_compile_definitions(${OS_COMPILED} PRIVATE OPENSCREAMER_PS3_PROFILE=1)
+endif()
+
+# PS3: use the existing serial raster path for an A/B performance test.
+option(OPENSCREAMER_PS3_SINGLE_RASTER "Disable the PS3 raster helper" OFF)
+if(OPENSCREAMER_PS3_SINGLE_RASTER)
+  target_compile_definitions(${OS_COMPILED} PRIVATE OPENSCREAMER_PS3_SINGLE_RASTER=1)
+endif()
+
 # the version (../VERSION + commits since, see tools/version.sh), looked up at every build
 add_custom_target(os_version
   COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/os_version.h
@@ -118,4 +130,12 @@ endif()
 if(MISTER_HYBRID)
   list(APPEND S2_OPTS "-fno-fast-math")
 endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "powerpc64")
+    list(APPEND S2_OPTS
+        
+        
+    )
+endif()
+
 set_source_files_properties(src/s2_hooks.c PROPERTIES COMPILE_OPTIONS "${S2_OPTS}")
