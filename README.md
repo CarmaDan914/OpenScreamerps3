@@ -1,3 +1,12 @@
+## OpenScreamer PS3 v0.9.0 – Gameplay
+
+[![Watch Gameplay](https://img.youtube.com/vi/TYtBNZCfCmI/maxresdefault.jpg)](https://www.youtube.com/watch?v=TYtBNZCfCmI)
+
+Gameplay on real PlayStation 3 hardware with RSX acceleration,
+HIRES (640x400) and near-constant 60 FPS.
+
+Click the thumbnail to watch the video on YouTube.
+
 # OpenScreamer
 
 A reimplementation of *Screamer* (Graffiti / Virgin Interactive, 1995, MS-DOS) and *Screamer 2*
